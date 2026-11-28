@@ -1,3 +1,5 @@
+import { formatMapScale } from "./mapScale";
+
 export interface PdfPageImage {
   jpeg: Uint8Array;
   width: number;
@@ -124,7 +126,7 @@ function drawCover(ctx: CanvasRenderingContext2D, img: HTMLImageElement, x: numb
   ctx.drawImage(img, (img.width - sw) / 2, (img.height - sh) / 2, sw, sh, x, y, w, h);
 }
 
-/** Page like sketch page 2: the full-bleed map with a north arrow and the scale bar text. */
+/** Full-bleed map page with a north arrow and scale text. */
 export async function composeMapPage(input: { title: string; screenshotDataUrl: string; scale: number }): Promise<PdfPageImage> {
   const img = await loadImage(input.screenshotDataUrl);
   const { canvas, ctx } = makeCanvas(PAGE_W, PAGE_H);
@@ -156,14 +158,13 @@ export async function composeMapPage(input: { title: string; screenshotDataUrl: 
   ctx.restore();
 
   // Scale (bottom left)
-  const scaleText = `1:${Math.round(input.scale / 100) * 100 || Math.round(input.scale)}`.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
   ctx.fillStyle = "rgba(255,255,255,0.85)";
   ctx.fillRect(16, PAGE_H - 86, 190, 70);
   ctx.fillStyle = "#111";
   ctx.textAlign = "left";
   ctx.font = `26px ${FONT}`;
   ctx.fillText("קנה מידה", 28, PAGE_H - 62);
-  ctx.fillText(scaleText, 28, PAGE_H - 32);
+  ctx.fillText(formatMapScale(input.scale), 28, PAGE_H - 32);
 
   return toPage(canvas);
 }
@@ -174,8 +175,8 @@ export interface MapCard {
   screenshotDataUrl: string | null;
 }
 
-/** Page like sketch page 3: titled portrait map cards side by side, first card on the right. */
-export async function composeCardsPage(cards: MapCard[]): Promise<PdfPageImage> {
+/** Five-map overview with titled portrait cards, first card on the right. */
+export async function composeCardsPage(cards: MapCard[], scale: number): Promise<PdfPageImage> {
   const { canvas, ctx } = makeCanvas(PAGE_W, PAGE_H);
   ctx.fillStyle = "#e1f3fc";
   ctx.fillRect(0, 0, PAGE_W, PAGE_H);
@@ -211,6 +212,11 @@ export async function composeCardsPage(cards: MapCard[]): Promise<PdfPageImage> 
       ctx.fillText("הקבוצה לא נמצאה במפה", x + cardW / 2, top + cardH / 2);
     }
   }
+
+  ctx.fillStyle = "#1b1b1b";
+  ctx.textAlign = "center";
+  ctx.font = `22px ${FONT}`;
+  ctx.fillText(formatMapScale(scale), PAGE_W / 2, top + cardH + 48);
   return toPage(canvas);
 }
 

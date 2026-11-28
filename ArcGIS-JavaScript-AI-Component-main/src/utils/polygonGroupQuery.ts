@@ -21,6 +21,7 @@ import {
   type TableColumn,
   type TableRow,
 } from "./groupPdf";
+import { standardScaleAtLeast } from "./mapScale";
 import { ZONE_NAME_FIELD, ZONE_ROWS, buildZoneColumns, mergeCells, ragCells, type ZoneAttrs } from "./zoneTable";
 import { fetchZoneInfo, type ZonePlanResult } from "./planInfo";
 
@@ -42,9 +43,6 @@ export const LAYER_GROUPS: LayerGroupSpec[] = [
   { key: "transport", label: "תחבורה וניידות", match: /תחבורה|ניידות/ },
   { key: "infrastructure", label: "תשתיות", match: /תשתיות|תשתית/ },
 ];
-
-/** The 4 groups shown as map cards on page 2 of the PDF, in sketch order. */
-const CARD_GROUP_KEYS = ["urban-design", "planning-areas", "transport", "infrastructure"];
 
 /** How much of the image width/height the area of interest (its bounding box) should fill in the PDF maps. */
 const FILL_FRACTION = 0.75;
@@ -452,22 +450,23 @@ export class PolygonGroupQueryController {
         if (runId !== this.runId) return; // a newer run / clear superseded this one
 
         this.groupLayerByKey.set(spec.key, group);
-        this.setVisible(group, true);
         const layerHits: LayerHit[] = [];
         for (const [i, { leaf, parents, count, countInPolygon, geometryType }] of hits.entries()) {
           const key = `${spec.key}:${i}`;
           this.leafByKey.set(key, leaf);
           const show = count > 0;
-          if (show) parents.forEach((p) => this.setVisible(p, true));
-          this.setVisible(leaf, show);
-          if (show) void this.clipToBuffer(leaf, buffer);
+          if (show) {
+            parents.forEach((p) => this.setVisible(p, true));
+            this.setVisible(leaf, true);
+            void this.clipToBuffer(leaf, buffer);
+          }
           layerHits.push({
             id: key,
             title: String(leaf.title ?? leaf.id),
             count,
             countInPolygon,
             geometryType,
-            visible: show,
+            visible: !!leaf.visible,
           });
         }
         layerHits.sort((a, b) => b.count - a.count);
@@ -475,6 +474,14 @@ export class PolygonGroupQueryController {
       }
 
       if (runId !== this.runId) return;
+      for (const [key, group] of this.groupLayerByKey) {
+        this.setVisible(group, key === "zoning");
+      }
+      for (const group of groups) {
+        for (const layer of group.layers) {
+          layer.visible = !!this.leafByKey.get(layer.id)?.visible;
+        }
+      }
       if (buffer.extent) {
         await this.view.goTo(buffer.extent.clone().expand(1.4), { duration: 600 }).catch(() => undefined);
       }
@@ -509,10 +516,7 @@ export class PolygonGroupQueryController {
   // ── Planning-info sheet (PDF) ──────────────────────────────────────────────
 
   /**
-   * One PDF, three kinds of page:
-   *  1. the zoning group (אזורי ייעוד) as a full map, like sketch page 2;
-   *  2. the other four groups as a row of map cards, like sketch page 3;
-   *  3. a table with one column per zone type, master-plan (RAG) text first and the zoning-layer attributes as fallback, like sketch page 5.
+   * One PDF with a five-group map overview, the zone table, and a full-page zoning map.
    * The layer visibility and view the user had are restored afterwards.
    */
   async exportInfoSheet(onProgress?: (message: string) => void): Promise<void> {
@@ -525,45 +529,87 @@ export class PolygonGroupQueryController {
     const cardFrame = this.frameFor(CARD_ASPECT);
 
     const savedVisibility = new Map<AnyLayer, boolean>();
-    for (const g of this.groupLayerByKey.values()) savedVisibility.set(g, !!g.visible);
+    const saveVisibilityTree = (layer: AnyLayer) => {
+      if (savedVisibility.has(layer)) return;
+      savedVisibility.set(layer, !!layer.visible);
+      childrenOf(layer).forEach(saveVisibilityTree);
+    };
+    for (const group of this.groupLayerByKey.values()) saveVisibilityTree(group);
     const savedViewpoint = this.view.viewpoint?.clone?.();
 
-    const showOnly = async (key: string | null, frame: Extent) => {
-      for (const [k, layer] of this.groupLayerByKey) layer.visible = k === key;
-      await this.view.goTo(frame, { animate: false }).catch(() => undefined);
+    const waitForView = async () => {
       await new Promise((r) => window.setTimeout(r, 300));
       await Promise.race([
         reactiveUtils.whenOnce(() => !this.view.updating),
         new Promise((r) => window.setTimeout(r, 15000)),
       ]);
     };
+
+    const showOnly = async (key: string, frame: Extent, requestedScale?: number): Promise<number> => {
+      for (const [k, layer] of this.groupLayerByKey) layer.visible = k === key;
+      const selectedGroup = key ? this.groupLayerByKey.get(key) : null;
+      if (selectedGroup) {
+        const showTree = (layer: AnyLayer) => {
+          layer.visible = true;
+          childrenOf(layer).forEach(showTree);
+        };
+        showTree(selectedGroup);
+      }
+
+      await this.view.goTo(frame, { animate: false });
+      await waitForView();
+
+      let scale = Number(this.view.scale);
+      if (!Number.isFinite(scale) || scale <= 0) throw new Error("לא ניתן לחשב את קנה המידה של המפה");
+      const targetScale = requestedScale ?? standardScaleAtLeast(scale);
+      if (Math.abs(scale - targetScale) > 0.5) {
+        await this.view.goTo({ center: this.view.center, scale: targetScale }, { animate: false });
+        await waitForView();
+        scale = Number(this.view.scale);
+        if (!Number.isFinite(scale) || scale <= 0) throw new Error("לא ניתן לחשב את קנה המידה של המפה");
+      }
+      if (scale < targetScale) {
+        const extent = this.view.extent?.clone?.();
+        if (!extent) throw new Error("לא ניתן להרחיק את תצוגת המפה לקנה המידה הנדרש");
+        await this.view.goTo(extent.expand((targetScale / scale) * 1.01), { animate: false });
+        await waitForView();
+        scale = Number(this.view.scale);
+        if (!Number.isFinite(scale) || scale < targetScale) {
+          throw new Error(`לא ניתן להבטיח קנה מידה של 1:${targetScale.toLocaleString("en-US")} לפחות`);
+        }
+      }
+      return targetScale;
+    };
     const shoot = async (): Promise<string> => (await this.view.takeScreenshot({ format: "png" })).dataUrl;
 
     try {
-      onProgress?.("מצלם: אזורי ייעוד");
-      await showOnly("zoning", pageFrame);
-      const page1 = await composeMapPage({
-        title: "אזורי ייעוד",
-        screenshotDataUrl: await shoot(),
-        scale: Number(this.view.scale) || 0,
-      });
-
       const cards: MapCard[] = [];
-      let first = true;
-      for (const key of CARD_GROUP_KEYS) {
-        const spec = LAYER_GROUPS.find((g) => g.key === key)!;
-        if (!this.groupLayerByKey.has(key)) {
+      let snapshotScale: number | undefined;
+      for (const spec of LAYER_GROUPS) {
+        if (!this.groupLayerByKey.has(spec.key)) {
           cards.push({ title: spec.label, screenshotDataUrl: null });
           continue;
         }
         onProgress?.(`מצלם: ${spec.label}`);
-        await showOnly(key, cardFrame);
-        if (first) first = false;
-        cards.push({ title: spec.label, screenshotDataUrl: await shoot() });
+        const scale = await showOnly(spec.key, cardFrame, snapshotScale);
+        snapshotScale = scale;
+        cards.push({
+          title: spec.label,
+          screenshotDataUrl: await shoot(),
+        });
       }
-      const page2 = await composeCardsPage(cards);
+      if (snapshotScale === undefined) throw new Error("לא ניתן לחשב קנה מידה לתמונות המפה");
+      const page1 = await composeCardsPage(cards, snapshotScale);
 
-      const page3 = await this.buildTablePage(onProgress);
+      const page2 = await this.buildTablePage(onProgress);
+
+      onProgress?.("מצלם: אזורי ייעוד");
+      const zoningScale = await showOnly("zoning", pageFrame);
+      const page3 = await composeMapPage({
+        title: "אזורי ייעוד",
+        screenshotDataUrl: await shoot(),
+        scale: zoningScale,
+      });
 
       downloadBytes(jpegsToPdf([page1, page2, page3]), "דף מידע מתארי.pdf");
     } finally {

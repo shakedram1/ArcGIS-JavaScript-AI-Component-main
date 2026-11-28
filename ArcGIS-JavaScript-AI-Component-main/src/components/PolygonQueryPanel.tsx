@@ -202,7 +202,7 @@ export function PolygonQueryPanel({ mapElementRef, isMapReady, webMapId, childre
                 תוצאות ל{result.mode === "boundary" ? "גבול התכנית" : "פוליגון"} + באפר {QUERY_BUFFER_METERS} מ׳
               </p>
               {result.groups.map((g) => (
-                <details key={g.key} className="pq-group" open={g.found && g.layers.some((l) => l.count > 0)}>
+                <details key={g.key} className="pq-group" open={g.key === "zoning"}>
                   <summary>
                     {g.label}
                     {g.found && <span className="pq-badge">{g.layers.filter((l) => l.count > 0).length}</span>}

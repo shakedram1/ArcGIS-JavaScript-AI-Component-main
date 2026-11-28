@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import WebMap from "@arcgis/core/WebMap";
 import { fetchPortalItemTitle, getCredential } from "../utils/arcgisOnline";
+import { DEFAULT_LIVE_MAP_SCALE } from "../utils/mapScale";
 
 const LAST_WEBMAP_STORAGE_KEY = "arcgis-assistant:last-webmap";
 
@@ -180,7 +181,7 @@ export function useWebMap(
     };
   }, [webMapId, isMapReady]);
 
-  // Sync home button viewpoint to the saved map viewpoint
+  // Use the saved map center at the app's default scale for the Home viewpoint.
   useEffect(() => {
     const mapElement = mapElementRef.current;
     const homeElement = homeElementRef.current;
@@ -192,12 +193,19 @@ export function useWebMap(
     void (async () => {
       try {
         await view.when();
+        view.constraints.snapToZoom = false;
         const map = view.map;
         if (typeof map?.load === "function") await map.load();
         const target = resolveSavedWebMapNavigationTarget(map);
         if (target) await view.goTo(target, { animate: false });
-      } catch {
-        // Navigation timing noise — ignore
+        await view.goTo(
+          { center: view.center, scale: DEFAULT_LIVE_MAP_SCALE },
+          { animate: false },
+        );
+      } catch (error) {
+        if (cancelled || (error instanceof Error && error.name === "AbortError")) return;
+        console.error("Failed to apply the default map viewpoint:", error);
+        return;
       }
       if (cancelled) return;
       const vp = view.viewpoint;
