@@ -197,7 +197,6 @@ export class PolygonGroupQueryController {
   private readonly map: ArcGISMap;
   private sketchLayer: GraphicsLayer;
   private sketchVM: SketchViewModel;
-  private touchedVisibility = new Map<AnyLayer, boolean>();
   private runId = 0;
   /** Sublayer ids are only unique per service, so results reference leaves by a generated key. */
   private leafByKey = new Map<string, FeatureLayer | Sublayer>();
@@ -259,7 +258,7 @@ export class PolygonGroupQueryController {
     this.onDrawing(false);
   }
 
-  /** Remove graphics and restore group visibility to what it was before. */
+  /** Remove polygon graphics and analysis while preserving current layer visibility. */
   clear(): void {
     this.runId++;
     this.onPolygonChange(false);
@@ -269,14 +268,6 @@ export class PolygonGroupQueryController {
     this.sketchLayer.removeAll();
     this.view.graphics.removeMany(this.resultGraphics);
     this.resultGraphics = [];
-    for (const [layer, visible] of this.touchedVisibility) {
-      try {
-        layer.visible = visible;
-      } catch {
-        /* ignore */
-      }
-    }
-    this.touchedVisibility.clear();
     this.leafByKey.clear();
     this.groupLayerByKey.clear();
     this.analysis = null;
@@ -366,11 +357,6 @@ export class PolygonGroupQueryController {
     });
     groups.sort((a, b) => indexOf(this.groupLayerByKey.get(a.key)) - indexOf(this.groupLayerByKey.get(b.key)));
     return { ...result, groups };
-  }
-
-  private setVisible(layer: AnyLayer, visible: boolean): void {
-    if (!this.touchedVisibility.has(layer)) this.touchedVisibility.set(layer, !!layer.visible);
-    layer.visible = visible;
   }
 
   // ── Plan boundary mode ─────────────────────────────────────────────────────
@@ -500,9 +486,6 @@ export class PolygonGroupQueryController {
       }
 
       if (runId !== this.runId) return;
-      for (const [key, group] of this.groupLayerByKey) {
-        this.setVisible(group, key === "zoning");
-      }
       if (buffer.extent) {
         await this.view.goTo(buffer.extent.clone().expand(1.4), { duration: 600 }).catch(() => undefined);
       }
