@@ -886,12 +886,15 @@ arcgis-map.ds-map {
 .pq-group > summary { cursor: pointer; font-weight: 600; display: flex; align-items: center; gap: 8px; }
 .pq-group > summary::before { content: ""; width: 6px; height: 6px; border-left: 1.5px solid; border-bottom: 1.5px solid; transform: rotate(45deg); }
 .pq-group[open] > summary::before { transform: rotate(-45deg); }
-.pq-group > summary > calcite-action { margin-inline-start: auto; }
 .pq-badge { background: #0079c1; color: #fff; border-radius: 999px; padding: 0 8px; font-size: 12px; }
-.pq-layer { display: flex; align-items: center; gap: 8px; padding: 3px 0; }
+.pq-layer { display: flex; align-items: center; gap: 8px; width: 100%; padding: 3px 0; border: 0; background: none; color: inherit; font: inherit; text-align: start; cursor: pointer; }
+.pq-layer:hover:not(:disabled) { background: var(--calcite-color-foreground-2, #f3f3f3); }
+.pq-layer:focus-visible { outline: 2px solid var(--calcite-color-brand, #0079c1); outline-offset: 2px; }
+.pq-layer:disabled { cursor: default; }
 .pq-layer--none { opacity: 0.5; }
 .pq-layer-title { flex: 1; }
 .pq-count { color: #666; font-size: 12px; }
+.pq-export-map { position: fixed; left: -10000px; top: 0; visibility: hidden; pointer-events: none; }
 .pq-empty { margin: 4px 0; color: #888; font-size: 12px; }
 .pq-pdf { margin: 4px 0; padding: 2px 8px; font-size: 12px; cursor: pointer; border: 1px solid #0079c1; color: #0079c1; background: #fff; border-radius: 4px; }
 .pq-pdf:disabled { opacity: 0.5; cursor: default; }

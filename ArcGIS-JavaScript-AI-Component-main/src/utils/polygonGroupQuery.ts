@@ -1,7 +1,11 @@
 import Graphic from "@arcgis/core/Graphic";
 import GraphicsLayer from "@arcgis/core/layers/GraphicsLayer";
 import SketchViewModel from "@arcgis/core/widgets/Sketch/SketchViewModel";
-import FeatureFilter from "@arcgis/core/layers/support/FeatureFilter";
+import ArcGISMap from "@arcgis/core/Map";
+import MapView from "@arcgis/core/views/MapView";
+import type FeatureLayer from "@arcgis/core/layers/FeatureLayer";
+import type GroupLayer from "@arcgis/core/layers/GroupLayer";
+import type Sublayer from "@arcgis/core/layers/support/Sublayer";
 import * as geodesicBufferOperator from "@arcgis/core/geometry/operators/geodesicBufferOperator.js";
 import * as unionOperator from "@arcgis/core/geometry/operators/unionOperator.js";
 import * as intersectionOperator from "@arcgis/core/geometry/operators/intersectionOperator.js";
@@ -22,6 +26,7 @@ import {
   type TableRow,
 } from "./groupPdf";
 import { standardScaleAtLeast } from "./mapScale";
+import { cloneGroupForExport } from "./mapSnapshot";
 import { ZONE_NAME_FIELD, ZONE_ROWS, buildZoneColumns, mergeCells, ragCells, type ZoneAttrs } from "./zoneTable";
 import { fetchZoneInfo, type ZonePlanResult } from "./planInfo";
 
@@ -62,7 +67,6 @@ export interface LayerHit {
   /** Features intersecting the polygon itself (count − countInPolygon = only in the buffer ring). */
   countInPolygon: number;
   geometryType: string;
-  visible: boolean;
 }
 
 export interface GroupResult {
@@ -112,14 +116,14 @@ function findGroupLayer(roots: AnyLayer[], spec: LayerGroupSpec): AnyLayer | nul
 }
 
 /** Every queryable leaf below a group (feature layers and map-service sublayers). */
-function collectLeaves(group: AnyLayer, parents: AnyLayer[] = []): { leaf: AnyLayer; parents: AnyLayer[] }[] {
-  const out: { leaf: AnyLayer; parents: AnyLayer[] }[] = [];
+function collectLeaves(group: AnyLayer): AnyLayer[] {
+  const out: AnyLayer[] = [];
   for (const child of childrenOf(group)) {
     const kids = childrenOf(child);
     if (kids.length > 0) {
-      out.push(...collectLeaves(child, [...parents, group]));
+      out.push(...collectLeaves(child));
     } else if (isQueryable(child)) {
-      out.push({ leaf: child, parents: [...parents, group] });
+      out.push(child);
     }
   }
   return out;
@@ -185,37 +189,38 @@ function symbolStyle(symbol: any): ZoneStyle | null {
 /**
  * Owns the sketch tool and the highlight graphics for one map view.
  * Flow: draw a polygon (or take the plan-boundary layer) → 100 m geodesic buffer → for each of the
- * 5 groups, query every sublayer against the buffer, show the layers that have features and clip
- * their rendering to the buffer → export the planning-info sheet (PDF).
+ * 5 groups, query every sublayer against the buffer without filtering map records
+ * → inspect intersecting records or export the planning-info sheet (PDF).
  */
 export class PolygonGroupQueryController {
-  private view: any;
+  private view: MapView;
+  private readonly map: ArcGISMap;
   private sketchLayer: GraphicsLayer;
   private sketchVM: SketchViewModel;
-  private filteredLayerViews: any[] = [];
   private touchedVisibility = new Map<AnyLayer, boolean>();
   private runId = 0;
   /** Sublayer ids are only unique per service, so results reference leaves by a generated key. */
-  private leafByKey = new Map<string, AnyLayer>();
-  private groupLayerByKey = new Map<string, AnyLayer>();
-  private visibilityHandles: { remove: () => void }[] = [];
+  private leafByKey = new Map<string, FeatureLayer | Sublayer>();
+  private groupLayerByKey = new Map<string, GroupLayer>();
+  private popupRequest: AbortController | null = null;
   private boundaryLayerByKey = new Map<string, AnyLayer>();
   private analysis: { polygon: Polygon; buffer: Polygon; mode: AnalysisMode; result: PolygonQueryResult } | null = null;
   /** In view.graphics: they render above every layer, including ones added later. */
   private resultGraphics: Graphic[] = [];
 
   constructor(
-    view: any,
+    view: MapView,
     private readonly onResult: (result: PolygonQueryResult) => void,
     private readonly onBusy: (busy: boolean) => void,
     private readonly onError: (message: string) => void,
     private readonly onDrawing: (drawing: boolean) => void,
-    private readonly onVisibility: (key: string, visible: boolean) => void,
     private readonly onPolygonChange: (exists: boolean) => void,
   ) {
+    if (!view.map) throw new Error("יש לטעון מפה לפני הפעלת בדיקת הפוליגון");
     this.view = view;
+    this.map = view.map;
     this.sketchLayer = new GraphicsLayer({ id: "polygon-query-sketch", listMode: "hide" });
-    view.map.add(this.sketchLayer);
+    this.map.add(this.sketchLayer);
 
     this.sketchVM = new SketchViewModel({
       view,
@@ -254,24 +259,16 @@ export class PolygonGroupQueryController {
     this.onDrawing(false);
   }
 
-  /** Remove graphics, filters, and restore layer visibility to what it was before. */
+  /** Remove graphics and restore group visibility to what it was before. */
   clear(): void {
     this.runId++;
     this.onPolygonChange(false);
-    this.visibilityHandles.forEach((handle) => handle.remove());
-    this.visibilityHandles = [];
+    this.popupRequest?.abort();
+    this.popupRequest = null;
     this.sketchVM.cancel();
     this.sketchLayer.removeAll();
     this.view.graphics.removeMany(this.resultGraphics);
     this.resultGraphics = [];
-    for (const lv of this.filteredLayerViews) {
-      try {
-        lv.filter = null;
-      } catch {
-        /* layer view may be gone */
-      }
-    }
-    this.filteredLayerViews = [];
     for (const [layer, visible] of this.touchedVisibility) {
       try {
         layer.visible = visible;
@@ -295,21 +292,57 @@ export class PolygonGroupQueryController {
     }
   }
 
-  setLayerVisible(layerId: string, visible: boolean): void {
+  /** Open the map's existing popup with all records counted for this layer, including the buffer. */
+  async openLayerPopup(layerId: string): Promise<void> {
+    const analysis = this.analysis;
     const layer = this.leafByKey.get(layerId);
-    if (!layer) return;
-    this.setVisible(layer, visible);
-  }
+    if (!analysis || !layer) throw new Error("לא נמצאה שכבה בתוצאות השרטוט");
 
-  setGroupVisible(groupKey: string, visible: boolean): void {
-    const group = this.groupLayerByKey.get(groupKey);
-    if (group) this.setVisible(group, visible);
-  }
+    this.popupRequest?.abort();
+    const request = new AbortController();
+    this.popupRequest = request;
+    try {
+      const query = layer.createQuery();
+      query.geometry = analysis.buffer;
+      query.spatialRelationship = "intersects";
+      const objectIds = await layer.queryObjectIds(query, { signal: request.signal });
+      if (objectIds.length === 0) throw new Error("לא נמצאו רשומות חותכות בשכבה");
+      query.outFields = ["*"];
+      query.returnGeometry = true;
+      query.outSpatialReference = this.view.spatialReference;
 
-  getVisibility(): Record<string, boolean> {
-    return Object.fromEntries(
-      [...this.groupLayerByKey, ...this.leafByKey].map(([key, layer]) => [key, !!layer.visible]),
-    );
+      const fetchBatch = async (ids: typeof objectIds): Promise<Graphic[]> => {
+        const batch = query.clone();
+        batch.objectIds = ids;
+        const result = await layer.queryFeatures(batch, { signal: request.signal });
+        if (!result.exceededTransferLimit) return result.features;
+        if (ids.length === 1) throw new Error("לא ניתן לטעון את כל הרשומות החותכות");
+        const middle = Math.ceil(ids.length / 2);
+        const first = await fetchBatch(ids.slice(0, middle));
+        const second = await fetchBatch(ids.slice(middle));
+        return [...first, ...second];
+      };
+      const features: Graphic[] = [];
+      for (let i = 0; i < objectIds.length; i += 200) {
+        const batch = await fetchBatch(objectIds.slice(i, i + 200));
+        features.push(...batch);
+      }
+      if (request.signal.aborted) return;
+      const template = layer.popupTemplate ?? layer.createPopupTemplate();
+      for (const feature of features) {
+        feature.layer = layer;
+        feature.popupTemplate = template;
+      }
+      await this.view.openPopup({
+        features,
+        location: analysis.polygon.extent?.center,
+      });
+    } catch (error) {
+      if (request.signal.aborted) return;
+      throw error;
+    } finally {
+      if (this.popupRequest === request) this.popupRequest = null;
+    }
   }
 
   /** Present the queried layers in the same order as the map's layer list. */
@@ -321,7 +354,7 @@ export class PolygonGroupQueryController {
         walk(childrenOf(layer));
       }
     };
-    walk(toArray(this.view.map.layers));
+    walk(toArray(this.map.layers));
     const indexOf = (layer: AnyLayer) => order.get(layer) ?? Infinity;
     const groups = result.groups.map((group) => {
       const layer = this.groupLayerByKey.get(group.key);
@@ -359,7 +392,7 @@ export class PolygonGroupQueryController {
         }
       });
     };
-    walk(toArray(this.view.map.layers), "L");
+    walk(toArray(this.map.layers), "L");
     found.sort((a, b) => Number(b.likely) - Number(a.likely));
     return found.map(({ key, title }) => ({ key, title }));
   }
@@ -414,7 +447,7 @@ export class PolygonGroupQueryController {
       ];
       this.view.graphics.addMany(this.resultGraphics);
 
-      const roots = toArray(this.view.map.layers);
+      const roots = toArray(this.map.layers);
       const groups: GroupResult[] = [];
 
       for (const spec of LAYER_GROUPS) {
@@ -425,7 +458,7 @@ export class PolygonGroupQueryController {
         }
         const leaves = collectLeaves(group);
         const hits = await Promise.all(
-          leaves.map(async ({ leaf, parents }) => {
+          leaves.map(async (leaf) => {
             let count = 0;
             let countInPolygon = 0;
             let geometryType = String(leaf.geometryType ?? "");
@@ -444,29 +477,22 @@ export class PolygonGroupQueryController {
               count = 0;
               countInPolygon = 0;
             }
-            return { leaf, parents, count, countInPolygon, geometryType };
+            return { leaf, count, countInPolygon, geometryType };
           }),
         );
         if (runId !== this.runId) return; // a newer run / clear superseded this one
 
         this.groupLayerByKey.set(spec.key, group);
         const layerHits: LayerHit[] = [];
-        for (const [i, { leaf, parents, count, countInPolygon, geometryType }] of hits.entries()) {
+        for (const [i, { leaf, count, countInPolygon, geometryType }] of hits.entries()) {
           const key = `${spec.key}:${i}`;
           this.leafByKey.set(key, leaf);
-          const show = count > 0;
-          if (show) {
-            parents.forEach((p) => this.setVisible(p, true));
-            this.setVisible(leaf, true);
-            void this.clipToBuffer(leaf, buffer);
-          }
           layerHits.push({
             id: key,
             title: String(leaf.title ?? leaf.id),
             count,
             countInPolygon,
             geometryType,
-            visible: !!leaf.visible,
           });
         }
         layerHits.sort((a, b) => b.count - a.count);
@@ -477,22 +503,11 @@ export class PolygonGroupQueryController {
       for (const [key, group] of this.groupLayerByKey) {
         this.setVisible(group, key === "zoning");
       }
-      for (const group of groups) {
-        for (const layer of group.layers) {
-          layer.visible = !!this.leafByKey.get(layer.id)?.visible;
-        }
-      }
       if (buffer.extent) {
         await this.view.goTo(buffer.extent.clone().expand(1.4), { duration: 600 }).catch(() => undefined);
       }
       const result: PolygonQueryResult = { groups, mode };
       this.analysis = { polygon, buffer, mode, result };
-      for (const [key, layer] of [...this.groupLayerByKey, ...this.leafByKey]) {
-        this.visibilityHandles.push(reactiveUtils.watch(
-          () => !!layer.visible,
-          (visible) => this.onVisibility(key, visible),
-        ));
-      }
       this.onResult(result);
     } catch (err) {
       this.onError(err instanceof Error ? err.message : String(err));
@@ -501,23 +516,11 @@ export class PolygonGroupQueryController {
     }
   }
 
-  /** Clip a feature layer's rendering to the buffer (map-service sublayers can't be clipped client-side). */
-  private async clipToBuffer(layer: AnyLayer, buffer: Polygon): Promise<void> {
-    if (layer?.type !== "feature") return;
-    try {
-      const lv = await this.view.whenLayerView(layer);
-      lv.filter = new FeatureFilter({ geometry: buffer, spatialRelationship: "intersects" });
-      this.filteredLayerViews.push(lv);
-    } catch {
-      /* layer view unavailable (e.g. layer hidden at this scale) — visibility is still applied */
-    }
-  }
-
   // ── Planning-info sheet (PDF) ──────────────────────────────────────────────
 
   /**
    * One PDF with a five-group map overview, the zone table, and a full-page zoning map.
-   * The layer visibility and view the user had are restored afterwards.
+   * Captures cloned groups in a hidden view without changing the live map.
    */
   async exportInfoSheet(onProgress?: (message: string) => void): Promise<void> {
     const a = this.analysis;
@@ -528,61 +531,72 @@ export class PolygonGroupQueryController {
     const pageFrame = this.frameFor(PAGE_W / PAGE_H);
     const cardFrame = this.frameFor(CARD_ASPECT);
 
-    const savedVisibility = new Map<AnyLayer, boolean>();
-    const saveVisibilityTree = (layer: AnyLayer) => {
-      if (savedVisibility.has(layer)) return;
-      savedVisibility.set(layer, !!layer.visible);
-      childrenOf(layer).forEach(saveVisibilityTree);
-    };
-    for (const group of this.groupLayerByKey.values()) saveVisibilityTree(group);
-    const savedViewpoint = this.view.viewpoint?.clone?.();
-
-    const waitForView = async () => {
-      await new Promise((r) => window.setTimeout(r, 300));
-      await Promise.race([
-        reactiveUtils.whenOnce(() => !this.view.updating),
-        new Promise((r) => window.setTimeout(r, 15000)),
-      ]);
-    };
-
-    const showOnly = async (key: string, frame: Extent, requestedScale?: number): Promise<number> => {
-      for (const [k, layer] of this.groupLayerByKey) layer.visible = k === key;
-      const selectedGroup = key ? this.groupLayerByKey.get(key) : null;
-      if (selectedGroup) {
-        const showTree = (layer: AnyLayer) => {
-          layer.visible = true;
-          childrenOf(layer).forEach(showTree);
-        };
-        showTree(selectedGroup);
-      }
-
-      await this.view.goTo(frame, { animate: false });
-      await waitForView();
-
-      let scale = Number(this.view.scale);
-      if (!Number.isFinite(scale) || scale <= 0) throw new Error("לא ניתן לחשב את קנה המידה של המפה");
-      const targetScale = requestedScale ?? standardScaleAtLeast(scale);
-      if (Math.abs(scale - targetScale) > 0.5) {
-        await this.view.goTo({ center: this.view.center, scale: targetScale }, { animate: false });
-        await waitForView();
-        scale = Number(this.view.scale);
-        if (!Number.isFinite(scale) || scale <= 0) throw new Error("לא ניתן לחשב את קנה המידה של המפה");
-      }
-      if (scale < targetScale) {
-        const extent = this.view.extent?.clone?.();
-        if (!extent) throw new Error("לא ניתן להרחיק את תצוגת המפה לקנה המידה הנדרש");
-        await this.view.goTo(extent.expand((targetScale / scale) * 1.01), { animate: false });
-        await waitForView();
-        scale = Number(this.view.scale);
-        if (!Number.isFinite(scale) || scale < targetScale) {
-          throw new Error(`לא ניתן להבטיח קנה מידה של 1:${targetScale.toLocaleString("en-US")} לפחות`);
-        }
-      }
-      return targetScale;
-    };
-    const shoot = async (): Promise<string> => (await this.view.takeScreenshot({ format: "png" })).dataUrl;
-
+    const exportGroups = new Map(
+      [...this.groupLayerByKey].map(([key, group]) => [key, cloneGroupForExport(group)]),
+    );
+    const exportMap = new ArcGISMap({
+      basemap: this.map.basemap?.clone(),
+      layers: [...exportGroups.values()],
+    });
+    const container = document.createElement("div");
+    container.className = "pq-export-map";
+    container.style.width = `${this.view.width}px`;
+    container.style.height = `${this.view.height}px`;
+    container.setAttribute("aria-hidden", "true");
+    document.body.appendChild(container);
+    let exportView: MapView | null = null;
     try {
+      const snapshotView = new MapView({
+        container,
+        map: exportMap,
+        spatialReference: this.view.spatialReference,
+        rotation: this.view.rotation,
+        constraints: { snapToZoom: false },
+        displayFilterEnabled: false,
+        ui: { components: [] },
+      });
+      exportView = snapshotView;
+      await snapshotView.when();
+
+      const waitForView = async () => {
+        await new Promise((r) => window.setTimeout(r, 300));
+        await reactiveUtils.whenOnce(
+          () => snapshotView.fatalError || (snapshotView.stationary && !snapshotView.updating),
+          { signal: AbortSignal.timeout(30000) },
+        );
+        if (snapshotView.fatalError) throw snapshotView.fatalError;
+      };
+
+      const showOnly = async (key: string, frame: Extent, requestedScale?: number): Promise<number> => {
+        for (const [k, layer] of exportGroups) layer.visible = k === key;
+
+        await snapshotView.goTo(frame, { animate: false });
+        await waitForView();
+
+        let scale = Number(snapshotView.scale);
+        if (!Number.isFinite(scale) || scale <= 0) throw new Error("לא ניתן לחשב את קנה המידה של המפה");
+        const targetScale = requestedScale ?? standardScaleAtLeast(scale);
+        if (Math.abs(scale - targetScale) > 0.5) {
+          await snapshotView.goTo({ center: snapshotView.center, scale: targetScale }, { animate: false });
+          await waitForView();
+          scale = Number(snapshotView.scale);
+          if (!Number.isFinite(scale) || scale <= 0) throw new Error("לא ניתן לחשב את קנה המידה של המפה");
+        }
+        if (scale < targetScale) {
+          const extent = snapshotView.extent?.clone();
+          if (!extent) throw new Error("לא ניתן להרחיק את תצוגת המפה לקנה המידה הנדרש");
+          await snapshotView.goTo(extent.expand((targetScale / scale) * 1.01), { animate: false });
+          await waitForView();
+          scale = Number(snapshotView.scale);
+          if (!Number.isFinite(scale) || scale < targetScale) {
+            throw new Error(`לא ניתן להבטיח קנה מידה של 1:${targetScale.toLocaleString("en-US")} לפחות`);
+          }
+        }
+        return targetScale;
+      };
+      snapshotView.graphics.addMany(this.resultGraphics.map((graphic) => graphic.clone()));
+      const shoot = async (): Promise<string> => (await snapshotView.takeScreenshot({ format: "png" })).dataUrl;
+
       const cards: MapCard[] = [];
       let snapshotScale: number | undefined;
       for (const spec of LAYER_GROUPS) {
@@ -613,8 +627,9 @@ export class PolygonGroupQueryController {
 
       downloadBytes(jpegsToPdf([page1, page2, page3]), "דף מידע מתארי.pdf");
     } finally {
-      for (const [layer, visible] of savedVisibility) layer.visible = visible;
-      if (savedViewpoint) await this.view.goTo(savedViewpoint, { animate: false }).catch(() => undefined);
+      exportView?.destroy();
+      exportMap.destroy();
+      container.remove();
     }
   }
 

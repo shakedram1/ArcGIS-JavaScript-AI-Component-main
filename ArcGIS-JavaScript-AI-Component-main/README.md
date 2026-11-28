@@ -46,6 +46,9 @@ Most of this app has been vibe coded with various coding agents. Review the code
 - Create and manage hosted feature layers from assistant results.
 - Customise the app header and chat panel via the theme editor (`?mode=edit`) — changes persist across browser refreshes via `localStorage`.
 - Collapse the chat without clearing its conversation, or resize it from its left edge (also using the arrow keys). App dialogs can be dragged by their headers.
+- Draw a polygon to count planning records intersecting it and its 100 m buffer without filtering records out of the live map. Click a layer/count row to browse those records in the layer's existing map popup; visibility remains controlled by the map's layer list.
+- Feature popups opened from either the map or polygon results can be moved by dragging their title or the empty space in the top record-navigation bar. Navigation buttons remain clickable. They have no connector to the selected geometry; the polygon-results panel can also be dragged by its header.
+- Export the planning-info PDF using a temporary hidden map with independently cloned groups and polygon graphics. Each group snapshot enables all its layers without polygon filtering or layer scale restrictions; the live map stays unchanged during export. The five-map overview is followed by the table and a full-page zoning map.
 
 ## Local Development Requirements
 

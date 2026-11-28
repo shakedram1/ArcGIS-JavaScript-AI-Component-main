@@ -1,6 +1,7 @@
 import React, { useEffect } from "react";
 import * as reactiveUtils from "@arcgis/core/core/reactiveUtils.js";
 import type { ViewMouseWheelEvent } from "@arcgis/core/views/input/types.js";
+import { makeMapPopupDraggable } from "../utils/mapPopup";
 import {
   DEFAULT_LIVE_MAP_SCALE,
   formatMapScale,
@@ -100,15 +101,18 @@ export function MapView({ webMapId, mapElementRef, homeElementRef, onTogglePdf, 
     let stationaryHandle: { remove: () => void } | null = null;
     let interactingHandle: { remove: () => void } | null = null;
     let wheelHandle: { remove: () => void } | null = null;
+    let popupCleanup: (() => void) | null = null;
     const clearWatches = () => {
       scaleHandle?.remove();
       stationaryHandle?.remove();
       interactingHandle?.remove();
       wheelHandle?.remove();
+      popupCleanup?.();
       scaleHandle = null;
       stationaryHandle = null;
       interactingHandle = null;
       wheelHandle = null;
+      popupCleanup = null;
       connectedView = null;
     };
 
@@ -123,6 +127,7 @@ export function MapView({ webMapId, mapElementRef, homeElementRef, onTogglePdf, 
       clearWatches();
       connectedView = view;
       view.constraints.snapToZoom = false;
+      popupCleanup = makeMapPopupDraggable(view, mapElement);
 
       let lastStandardScale = DEFAULT_LIVE_MAP_SCALE;
       let userInteracted = false;
