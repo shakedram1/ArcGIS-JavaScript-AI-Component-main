@@ -41,6 +41,7 @@ Most of this app has been vibe coded with various coding agents. Review the code
 
 - Sign in with ArcGIS and load an existing WebMap or create a new one.
 - Use built-in map-aware assistant tools for navigation and data exploration.
+- Live zoom buttons and the mouse wheel move to the adjacent configured scale in the requested direction, including when navigation leaves the map between stops. Zoom controls are disabled only at their respective scale limits.
 - Use MCP-backed tools for external workflows such as weather, catalog, or custom server tasks.
 - Render MCP geography on the map when results include places, ranked city lists, or bounding boxes — each map pin shows a popup sourced from the specific article or record that mentioned that place, not a generic summary.
 - Create and manage hosted feature layers from assistant results.

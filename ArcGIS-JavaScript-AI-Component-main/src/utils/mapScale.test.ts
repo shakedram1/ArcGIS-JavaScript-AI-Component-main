@@ -39,6 +39,20 @@ test("snaps live zooms to the configured stops in the user's zoom direction", ()
   assert.equal(liveMapScaleAfterZoom(80_000, 75_000), 75_000);
 });
 
+test("steps from intermediate scales without skipping stops or reacting to roundoff", () => {
+  const cases = [
+    { scale: 70_000, zoomIn: 50_000, zoomOut: 75_000 },
+    { scale: 40_000, zoomIn: 20_000, zoomOut: 50_000 },
+    { scale: 700, zoomIn: 500, zoomOut: 1_000 },
+    { scale: 50_000 + 1e-8, zoomIn: 20_000, zoomOut: 75_000 },
+    { scale: 50_000 - 1e-8, zoomIn: 20_000, zoomOut: 75_000 },
+  ];
+  for (const { scale, zoomIn, zoomOut } of cases) {
+    assert.equal(nextLiveMapScale(scale, "in"), zoomIn);
+    assert.equal(nextLiveMapScale(scale, "out"), zoomOut);
+  }
+});
+
 test("formats scale denominators with thousands separators", () => {
   assert.equal(formatMapScale(5_000), "1:5,000");
   assert.equal(formatMapScale(12_500), "1:12,500");

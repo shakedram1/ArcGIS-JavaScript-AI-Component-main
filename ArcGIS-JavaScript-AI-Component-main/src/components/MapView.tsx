@@ -218,7 +218,7 @@ export function MapView({ webMapId, mapElementRef, homeElementRef, onTogglePdf, 
           className="map-zoom-button"
           aria-label="זום פנימה"
           title="זום פנימה"
-          disabled={scale === null || nextLiveMapScale(scale, "in") === nearestLiveMapScale(scale)}
+          disabled={scale === null || Math.abs(nextLiveMapScale(scale, "in") - scale) < 1}
           onClick={() => zoomToAdjacentScale("in")}
         >
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
@@ -230,7 +230,7 @@ export function MapView({ webMapId, mapElementRef, homeElementRef, onTogglePdf, 
           className="map-zoom-button"
           aria-label="זום החוצה"
           title="זום החוצה"
-          disabled={scale === null || nextLiveMapScale(scale, "out") === nearestLiveMapScale(scale)}
+          disabled={scale === null || Math.abs(nextLiveMapScale(scale, "out") - scale) < 1}
           onClick={() => zoomToAdjacentScale("out")}
         >
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">

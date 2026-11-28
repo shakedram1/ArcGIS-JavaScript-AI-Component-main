@@ -54,12 +54,19 @@ export function nearestLiveMapScale(scale: number): number {
 }
 
 export function nextLiveMapScale(scale: number, direction: "in" | "out"): number {
-  const currentScale = nearestLiveMapScale(scale);
-  const currentIndex = LIVE_MAP_SCALE_STOPS.indexOf(currentScale);
-  const nextIndex = direction === "in"
-    ? Math.max(0, currentIndex - 1)
-    : Math.min(LIVE_MAP_SCALE_STOPS.length - 1, currentIndex + 1);
-  return LIVE_MAP_SCALE_STOPS[nextIndex];
+  if (!Number.isFinite(scale) || scale <= 0) {
+    throw new RangeError("Map scale must be a positive finite number.");
+  }
+
+  // Match the zoom handler's one-unit tolerance for settled scale roundoff.
+  if (direction === "out") {
+    return LIVE_MAP_SCALE_STOPS.find((candidate) => candidate - scale >= 1)
+      ?? MAX_LIVE_MAP_SCALE;
+  }
+  for (let index = LIVE_MAP_SCALE_STOPS.length - 1; index >= 0; index--) {
+    if (scale - LIVE_MAP_SCALE_STOPS[index] >= 1) return LIVE_MAP_SCALE_STOPS[index];
+  }
+  return MIN_LIVE_MAP_SCALE;
 }
 
 export function liveMapScaleAfterZoom(scale: number, previousScale: number | null): number {
