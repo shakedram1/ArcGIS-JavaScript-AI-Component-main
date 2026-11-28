@@ -1,7 +1,13 @@
 import Graphic from "@arcgis/core/Graphic";
 import GraphicsLayer from "@arcgis/core/layers/GraphicsLayer";
 import SketchViewModel from "@arcgis/core/widgets/Sketch/SketchViewModel";
-import FeatureFilter from "@arcgis/core/layers/support/FeatureFilter";
+import ArcGISMap from "@arcgis/core/Map";
+import MapView from "@arcgis/core/views/MapView";
+import type FeatureLayer from "@arcgis/core/layers/FeatureLayer";
+import type GroupLayer from "@arcgis/core/layers/GroupLayer";
+import type Sublayer from "@arcgis/core/layers/support/Sublayer";
+import ActionButton from "@arcgis/core/support/actions/ActionButton";
+import type { ActionEvent } from "@arcgis/core/widgets/Popup/types";
 import * as geodesicBufferOperator from "@arcgis/core/geometry/operators/geodesicBufferOperator.js";
 import * as unionOperator from "@arcgis/core/geometry/operators/unionOperator.js";
 import * as intersectionOperator from "@arcgis/core/geometry/operators/intersectionOperator.js";
@@ -10,19 +16,19 @@ import Extent from "@arcgis/core/geometry/Extent";
 import type Polygon from "@arcgis/core/geometry/Polygon";
 import {
   CARD_ASPECT,
-  PAGE_H,
-  PAGE_W,
   composeCardsPage,
-  composeMapPage,
-  composeTablePage,
+  composeTablePages,
   downloadBytes,
   jpegsToPdf,
   type MapCard,
   type TableColumn,
   type TableRow,
 } from "./groupPdf";
+import { standardScaleAtLeast } from "./mapScale";
+import { cloneGroupForExport } from "./mapSnapshot";
 import { ZONE_NAME_FIELD, ZONE_ROWS, buildZoneColumns, mergeCells, ragCells, type ZoneAttrs } from "./zoneTable";
 import { fetchZoneInfo, type ZonePlanResult } from "./planInfo";
+import { queryRecordPage, RECORD_PAGE_SIZE } from "./recordPaging";
 
 /** Buffer distance (meters) applied around the drawn polygon / plan boundary. */
 export const QUERY_BUFFER_METERS = 100;
@@ -43,9 +49,6 @@ export const LAYER_GROUPS: LayerGroupSpec[] = [
   { key: "infrastructure", label: "תשתיות", match: /תשתיות|תשתית/ },
 ];
 
-/** The 4 groups shown as map cards on page 2 of the PDF, in sketch order. */
-const CARD_GROUP_KEYS = ["urban-design", "planning-areas", "transport", "infrastructure"];
-
 /** How much of the image width/height the area of interest (its bounding box) should fill in the PDF maps. */
 const FILL_FRACTION = 0.75;
 
@@ -64,7 +67,6 @@ export interface LayerHit {
   /** Features intersecting the polygon itself (count − countInPolygon = only in the buffer ring). */
   countInPolygon: number;
   geometryType: string;
-  visible: boolean;
 }
 
 export interface GroupResult {
@@ -114,14 +116,14 @@ function findGroupLayer(roots: AnyLayer[], spec: LayerGroupSpec): AnyLayer | nul
 }
 
 /** Every queryable leaf below a group (feature layers and map-service sublayers). */
-function collectLeaves(group: AnyLayer, parents: AnyLayer[] = []): { leaf: AnyLayer; parents: AnyLayer[] }[] {
-  const out: { leaf: AnyLayer; parents: AnyLayer[] }[] = [];
+function collectLeaves(group: AnyLayer): AnyLayer[] {
+  const out: AnyLayer[] = [];
   for (const child of childrenOf(group)) {
     const kids = childrenOf(child);
     if (kids.length > 0) {
-      out.push(...collectLeaves(child, [...parents, group]));
+      out.push(...collectLeaves(child));
     } else if (isQueryable(child)) {
-      out.push({ leaf: child, parents: [...parents, group] });
+      out.push(child);
     }
   }
   return out;
@@ -187,37 +189,37 @@ function symbolStyle(symbol: any): ZoneStyle | null {
 /**
  * Owns the sketch tool and the highlight graphics for one map view.
  * Flow: draw a polygon (or take the plan-boundary layer) → 100 m geodesic buffer → for each of the
- * 5 groups, query every sublayer against the buffer, show the layers that have features and clip
- * their rendering to the buffer → export the planning-info sheet (PDF).
+ * 5 groups, query every sublayer against the buffer without filtering map records
+ * → inspect intersecting records or export the planning-info sheet (PDF).
  */
 export class PolygonGroupQueryController {
-  private view: any;
+  private view: MapView;
+  private readonly map: ArcGISMap;
   private sketchLayer: GraphicsLayer;
   private sketchVM: SketchViewModel;
-  private filteredLayerViews: any[] = [];
-  private touchedVisibility = new Map<AnyLayer, boolean>();
   private runId = 0;
   /** Sublayer ids are only unique per service, so results reference leaves by a generated key. */
-  private leafByKey = new Map<string, AnyLayer>();
-  private groupLayerByKey = new Map<string, AnyLayer>();
-  private visibilityHandles: { remove: () => void }[] = [];
+  private leafByKey = new Map<string, FeatureLayer | Sublayer>();
+  private groupLayerByKey = new Map<string, GroupLayer>();
+  private popupRequest: AbortController | null = null;
   private boundaryLayerByKey = new Map<string, AnyLayer>();
   private analysis: { polygon: Polygon; buffer: Polygon; mode: AnalysisMode; result: PolygonQueryResult } | null = null;
   /** In view.graphics: they render above every layer, including ones added later. */
   private resultGraphics: Graphic[] = [];
 
   constructor(
-    view: any,
+    view: MapView,
     private readonly onResult: (result: PolygonQueryResult) => void,
     private readonly onBusy: (busy: boolean) => void,
-    private readonly onError: (message: string) => void,
+    private readonly onError: (message: string | null) => void,
     private readonly onDrawing: (drawing: boolean) => void,
-    private readonly onVisibility: (key: string, visible: boolean) => void,
     private readonly onPolygonChange: (exists: boolean) => void,
   ) {
+    if (!view.map) throw new Error("יש לטעון מפה לפני הפעלת בדיקת הפוליגון");
     this.view = view;
+    this.map = view.map;
     this.sketchLayer = new GraphicsLayer({ id: "polygon-query-sketch", listMode: "hide" });
-    view.map.add(this.sketchLayer);
+    this.map.add(this.sketchLayer);
 
     this.sketchVM = new SketchViewModel({
       view,
@@ -256,32 +258,17 @@ export class PolygonGroupQueryController {
     this.onDrawing(false);
   }
 
-  /** Remove graphics, filters, and restore layer visibility to what it was before. */
+  /** Remove polygon graphics and analysis while preserving current layer visibility. */
   clear(): void {
     this.runId++;
     this.onPolygonChange(false);
-    this.visibilityHandles.forEach((handle) => handle.remove());
-    this.visibilityHandles = [];
+    this.popupRequest?.abort();
+    this.popupRequest = null;
+    this.view.closePopup();
     this.sketchVM.cancel();
     this.sketchLayer.removeAll();
     this.view.graphics.removeMany(this.resultGraphics);
     this.resultGraphics = [];
-    for (const lv of this.filteredLayerViews) {
-      try {
-        lv.filter = null;
-      } catch {
-        /* layer view may be gone */
-      }
-    }
-    this.filteredLayerViews = [];
-    for (const [layer, visible] of this.touchedVisibility) {
-      try {
-        layer.visible = visible;
-      } catch {
-        /* ignore */
-      }
-    }
-    this.touchedVisibility.clear();
     this.leafByKey.clear();
     this.groupLayerByKey.clear();
     this.analysis = null;
@@ -297,21 +284,106 @@ export class PolygonGroupQueryController {
     }
   }
 
-  setLayerVisible(layerId: string, visible: boolean): void {
+  /** Browse the counted records in bounded pages using the map's existing popup. */
+  async openLayerPopup(layerId: string): Promise<void> {
+    const analysis = this.analysis;
     const layer = this.leafByKey.get(layerId);
-    if (!layer) return;
-    this.setVisible(layer, visible);
-  }
+    if (!analysis || !layer) throw new Error("לא נמצאה שכבה בתוצאות השרטוט");
 
-  setGroupVisible(groupKey: string, visible: boolean): void {
-    const group = this.groupLayerByKey.get(groupKey);
-    if (group) this.setVisible(group, visible);
-  }
+    this.popupRequest?.abort();
+    this.view.closePopup();
+    const request = new AbortController();
+    this.popupRequest = request;
+    try {
+      const query = layer.createQuery();
+      query.geometry = analysis.buffer;
+      query.spatialRelationship = "intersects";
+      const objectIds = await layer.queryObjectIds(query, { signal: request.signal });
+      if (objectIds.length === 0) throw new Error("לא נמצאו רשומות חותכות בשכבה");
+      query.outFields = ["*"];
+      query.returnGeometry = true;
+      query.outSpatialReference = this.view.spatialReference;
 
-  getVisibility(): Record<string, boolean> {
-    return Object.fromEntries(
-      [...this.groupLayerByKey, ...this.leafByKey].map(([key, layer]) => [key, !!layer.visible]),
-    );
+      const fetchBatch = async (ids: typeof objectIds) => {
+        const batch = query.clone();
+        batch.objectIds = ids;
+        return layer.queryFeatures(batch, { signal: request.signal });
+      };
+      const savedTemplate = layer.popupTemplate ?? layer.createPopupTemplate();
+      if (!savedTemplate) throw new Error("לא ניתן ליצור חלון רשומות לשכבה");
+      const template = savedTemplate.clone();
+      const previous = new ActionButton({
+        id: "polygon-records-previous-page", title: "לעמוד הקודם", icon: "chevron-right",
+      });
+      const next = new ActionButton({
+        id: "polygon-records-next-page", title: "לעמוד הבא", icon: "chevron-left",
+      });
+      const status = new ActionButton({ id: "polygon-records-page", disabled: true, icon: "list" });
+      const authoredActions = template.actions?.toArray() ?? [];
+      const pageCount = Math.ceil(objectIds.length / RECORD_PAGE_SIZE);
+      if (pageCount > 1) template.actions = [status, previous, next, ...authoredActions];
+      let currentPage = 0;
+      const showPage = async (page: number) => {
+        this.onError(null);
+        previous.disabled = next.disabled = true;
+        status.active = true;
+        try {
+          const features = await queryRecordPage(objectIds, page, fetchBatch, request.signal);
+          for (const feature of features) {
+            feature.layer = layer;
+            feature.popupTemplate = template;
+          }
+          await this.view.openPopup({ features, location: analysis.polygon.extent?.center });
+          if (request.signal.aborted) {
+            if (this.view.popup?.selectedFeature?.popupTemplate === template) this.view.closePopup();
+            return;
+          }
+          currentPage = page;
+          const first = page * RECORD_PAGE_SIZE + 1;
+          const last = Math.min((page + 1) * RECORD_PAGE_SIZE, objectIds.length);
+          status.title = `עמוד ${page + 1} מתוך ${pageCount} · רשומות ${first}–${last} מתוך ${objectIds.length}`;
+        } finally {
+          status.active = false;
+          if (!request.signal.aborted) {
+            previous.disabled = currentPage === 0;
+            next.disabled = currentPage === pageCount - 1;
+          }
+        }
+      };
+      await showPage(0);
+      if (request.signal.aborted) return;
+      if (pageCount === 1) {
+        if (this.popupRequest === request) this.popupRequest = null;
+        return;
+      }
+      const popup = this.view.popup;
+      if (!popup) throw new Error("לא ניתן לפתוח את חלון הרשומות");
+      const actionHandle = popup.on("trigger-action", ({ action }: ActionEvent) => {
+        if (action.disabled) return;
+        const page = action.id === previous.id ? currentPage - 1 : action.id === next.id ? currentPage + 1 : null;
+        if (page === null) return;
+        void showPage(page).catch((error: unknown) => {
+          if (!request.signal.aborted) this.onError(error instanceof Error ? error.message : String(error));
+        });
+      });
+      const closeHandle = reactiveUtils.watch(
+        () => [popup.visible, popup.selectedFeature] as const,
+        ([visible, feature]) => {
+          if (!visible || (feature && feature.popupTemplate !== template)) request.abort();
+        },
+      );
+      request.signal.addEventListener("abort", () => {
+        actionHandle.remove();
+        closeHandle.remove();
+        previous.disabled = next.disabled = true;
+        if (this.popupRequest === request) this.popupRequest = null;
+      }, { once: true });
+    } catch (error) {
+      const cancelled = request.signal.aborted;
+      request.abort();
+      if (this.popupRequest === request) this.popupRequest = null;
+      if (!cancelled) throw error;
+    }
   }
 
   /** Present the queried layers in the same order as the map's layer list. */
@@ -323,7 +395,7 @@ export class PolygonGroupQueryController {
         walk(childrenOf(layer));
       }
     };
-    walk(toArray(this.view.map.layers));
+    walk(toArray(this.map.layers));
     const indexOf = (layer: AnyLayer) => order.get(layer) ?? Infinity;
     const groups = result.groups.map((group) => {
       const layer = this.groupLayerByKey.get(group.key);
@@ -335,11 +407,6 @@ export class PolygonGroupQueryController {
     });
     groups.sort((a, b) => indexOf(this.groupLayerByKey.get(a.key)) - indexOf(this.groupLayerByKey.get(b.key)));
     return { ...result, groups };
-  }
-
-  private setVisible(layer: AnyLayer, visible: boolean): void {
-    if (!this.touchedVisibility.has(layer)) this.touchedVisibility.set(layer, !!layer.visible);
-    layer.visible = visible;
   }
 
   // ── Plan boundary mode ─────────────────────────────────────────────────────
@@ -361,7 +428,7 @@ export class PolygonGroupQueryController {
         }
       });
     };
-    walk(toArray(this.view.map.layers), "L");
+    walk(toArray(this.map.layers), "L");
     found.sort((a, b) => Number(b.likely) - Number(a.likely));
     return found.map(({ key, title }) => ({ key, title }));
   }
@@ -416,7 +483,7 @@ export class PolygonGroupQueryController {
       ];
       this.view.graphics.addMany(this.resultGraphics);
 
-      const roots = toArray(this.view.map.layers);
+      const roots = toArray(this.map.layers);
       const groups: GroupResult[] = [];
 
       for (const spec of LAYER_GROUPS) {
@@ -427,7 +494,7 @@ export class PolygonGroupQueryController {
         }
         const leaves = collectLeaves(group);
         const hits = await Promise.all(
-          leaves.map(async ({ leaf, parents }) => {
+          leaves.map(async (leaf) => {
             let count = 0;
             let countInPolygon = 0;
             let geometryType = String(leaf.geometryType ?? "");
@@ -446,28 +513,22 @@ export class PolygonGroupQueryController {
               count = 0;
               countInPolygon = 0;
             }
-            return { leaf, parents, count, countInPolygon, geometryType };
+            return { leaf, count, countInPolygon, geometryType };
           }),
         );
         if (runId !== this.runId) return; // a newer run / clear superseded this one
 
         this.groupLayerByKey.set(spec.key, group);
-        this.setVisible(group, true);
         const layerHits: LayerHit[] = [];
-        for (const [i, { leaf, parents, count, countInPolygon, geometryType }] of hits.entries()) {
+        for (const [i, { leaf, count, countInPolygon, geometryType }] of hits.entries()) {
           const key = `${spec.key}:${i}`;
           this.leafByKey.set(key, leaf);
-          const show = count > 0;
-          if (show) parents.forEach((p) => this.setVisible(p, true));
-          this.setVisible(leaf, show);
-          if (show) void this.clipToBuffer(leaf, buffer);
           layerHits.push({
             id: key,
             title: String(leaf.title ?? leaf.id),
             count,
             countInPolygon,
             geometryType,
-            visible: show,
           });
         }
         layerHits.sort((a, b) => b.count - a.count);
@@ -480,12 +541,6 @@ export class PolygonGroupQueryController {
       }
       const result: PolygonQueryResult = { groups, mode };
       this.analysis = { polygon, buffer, mode, result };
-      for (const [key, layer] of [...this.groupLayerByKey, ...this.leafByKey]) {
-        this.visibilityHandles.push(reactiveUtils.watch(
-          () => !!layer.visible,
-          (visible) => this.onVisibility(key, visible),
-        ));
-      }
       this.onResult(result);
     } catch (err) {
       this.onError(err instanceof Error ? err.message : String(err));
@@ -494,26 +549,11 @@ export class PolygonGroupQueryController {
     }
   }
 
-  /** Clip a feature layer's rendering to the buffer (map-service sublayers can't be clipped client-side). */
-  private async clipToBuffer(layer: AnyLayer, buffer: Polygon): Promise<void> {
-    if (layer?.type !== "feature") return;
-    try {
-      const lv = await this.view.whenLayerView(layer);
-      lv.filter = new FeatureFilter({ geometry: buffer, spatialRelationship: "intersects" });
-      this.filteredLayerViews.push(lv);
-    } catch {
-      /* layer view unavailable (e.g. layer hidden at this scale) — visibility is still applied */
-    }
-  }
-
   // ── Planning-info sheet (PDF) ──────────────────────────────────────────────
 
   /**
-   * One PDF, three kinds of page:
-   *  1. the zoning group (אזורי ייעוד) as a full map, like sketch page 2;
-   *  2. the other four groups as a row of map cards, like sketch page 3;
-   *  3. a table with one column per zone type, master-plan (RAG) text first and the zoning-layer attributes as fallback, like sketch page 5.
-   * The layer visibility and view the user had are restored afterwards.
+   * Landscape A4 overview followed by readable table sections beside a larger zoning map.
+   * Captures cloned groups in a hidden view without changing the live map.
    */
   async exportInfoSheet(onProgress?: (message: string) => void): Promise<void> {
     const a = this.analysis;
@@ -521,54 +561,112 @@ export class PolygonGroupQueryController {
     if (!this.groupLayerByKey.get("zoning")) throw new Error("לא נמצאה קבוצת שכבות 'אזורי ייעוד' במפה");
     if (!a.polygon.extent) throw new Error("לא ניתן לחשב את תחום האזור");
 
-    const pageFrame = this.frameFor(PAGE_W / PAGE_H);
     const cardFrame = this.frameFor(CARD_ASPECT);
 
-    const savedVisibility = new Map<AnyLayer, boolean>();
-    for (const g of this.groupLayerByKey.values()) savedVisibility.set(g, !!g.visible);
-    const savedViewpoint = this.view.viewpoint?.clone?.();
-
-    const showOnly = async (key: string | null, frame: Extent) => {
-      for (const [k, layer] of this.groupLayerByKey) layer.visible = k === key;
-      await this.view.goTo(frame, { animate: false }).catch(() => undefined);
-      await new Promise((r) => window.setTimeout(r, 300));
-      await Promise.race([
-        reactiveUtils.whenOnce(() => !this.view.updating),
-        new Promise((r) => window.setTimeout(r, 15000)),
-      ]);
-    };
-    const shoot = async (): Promise<string> => (await this.view.takeScreenshot({ format: "png" })).dataUrl;
-
+    const exportGroups = new Map(
+      [...this.groupLayerByKey].map(([key, group]) => [key, cloneGroupForExport(group)]),
+    );
+    const exportMap = new ArcGISMap({
+      basemap: this.map.basemap?.clone(),
+      layers: [...exportGroups.values()],
+    });
+    const container = document.createElement("div");
+    container.className = "pq-export-map";
+    container.style.width = `${this.view.width}px`;
+    container.style.height = `${this.view.height}px`;
+    container.setAttribute("aria-hidden", "true");
+    document.body.appendChild(container);
+    let exportView: MapView | null = null;
     try {
-      onProgress?.("מצלם: אזורי ייעוד");
-      await showOnly("zoning", pageFrame);
-      const page1 = await composeMapPage({
-        title: "אזורי ייעוד",
-        screenshotDataUrl: await shoot(),
-        scale: Number(this.view.scale) || 0,
+      const snapshotView = new MapView({
+        container,
+        map: exportMap,
+        spatialReference: this.view.spatialReference,
+        rotation: this.view.rotation,
+        constraints: { snapToZoom: false },
+        displayFilterEnabled: false,
+        ui: { components: [] },
       });
+      exportView = snapshotView;
+      await snapshotView.when();
+
+      const waitForView = async () => {
+        await new Promise((r) => window.setTimeout(r, 300));
+        await reactiveUtils.whenOnce(
+          () => snapshotView.fatalError || (snapshotView.stationary && !snapshotView.updating),
+          { signal: AbortSignal.timeout(30000) },
+        );
+        if (snapshotView.fatalError) throw snapshotView.fatalError;
+      };
+
+      const showOnly = async (key: string, frame: Extent, requestedScale?: number): Promise<number> => {
+        for (const [k, layer] of exportGroups) layer.visible = k === key;
+
+        await snapshotView.goTo(frame, { animate: false });
+        await waitForView();
+
+        let scale = Number(snapshotView.scale);
+        if (!Number.isFinite(scale) || scale <= 0) throw new Error("לא ניתן לחשב את קנה המידה של המפה");
+        const targetScale = requestedScale ?? standardScaleAtLeast(scale);
+        if (Math.abs(scale - targetScale) > 0.5) {
+          await snapshotView.goTo({ center: snapshotView.center, scale: targetScale }, { animate: false });
+          await waitForView();
+          scale = Number(snapshotView.scale);
+          if (!Number.isFinite(scale) || scale <= 0) throw new Error("לא ניתן לחשב את קנה המידה של המפה");
+        }
+        if (scale < targetScale) {
+          const extent = snapshotView.extent?.clone();
+          if (!extent) throw new Error("לא ניתן להרחיק את תצוגת המפה לקנה המידה הנדרש");
+          await snapshotView.goTo(extent.expand((targetScale / scale) * 1.01), { animate: false });
+          await waitForView();
+          scale = Number(snapshotView.scale);
+          if (!Number.isFinite(scale) || scale < targetScale) {
+            throw new Error(`לא ניתן להבטיח קנה מידה של 1:${targetScale.toLocaleString("en-US")} לפחות`);
+          }
+        }
+        return targetScale;
+      };
+      snapshotView.graphics.addMany(this.resultGraphics.map((graphic) => graphic.clone()));
+      const shoot = async (): Promise<string> => (await snapshotView.takeScreenshot({ format: "png" })).dataUrl;
 
       const cards: MapCard[] = [];
-      let first = true;
-      for (const key of CARD_GROUP_KEYS) {
-        const spec = LAYER_GROUPS.find((g) => g.key === key)!;
-        if (!this.groupLayerByKey.has(key)) {
+      let snapshotScale: number | undefined;
+      for (const spec of LAYER_GROUPS) {
+        if (!this.groupLayerByKey.has(spec.key)) {
           cards.push({ title: spec.label, screenshotDataUrl: null });
           continue;
         }
         onProgress?.(`מצלם: ${spec.label}`);
-        await showOnly(key, cardFrame);
-        if (first) first = false;
-        cards.push({ title: spec.label, screenshotDataUrl: await shoot() });
+        const scale = await showOnly(spec.key, cardFrame, snapshotScale);
+        snapshotScale = scale;
+        cards.push({
+          title: spec.label,
+          screenshotDataUrl: await shoot(),
+        });
       }
-      const page2 = await composeCardsPage(cards);
+      if (snapshotScale === undefined) throw new Error("לא ניתן לחשב קנה מידה לתמונות המפה");
+      const page1 = await composeCardsPage(cards, snapshotScale);
 
-      const page3 = await this.buildTablePage(onProgress);
+      const table = await this.buildTableData(onProgress);
 
-      downloadBytes(jpegsToPdf([page1, page2, page3]), "דף מידע מתארי.pdf");
+      onProgress?.("מצלם: אזורי ייעוד");
+      const zoningScale = await showOnly("zoning", cardFrame);
+      const zoningScreenshot = await shoot();
+      const tablePages = await composeTablePages({
+        ...table,
+        map: {
+          title: "אזורי ייעוד",
+          screenshotDataUrl: zoningScreenshot,
+          scale: zoningScale,
+        },
+      });
+
+      const pdf = jpegsToPdf([page1, ...tablePages]);
+      downloadBytes(pdf, "דף מידע מתארי.pdf");
     } finally {
-      for (const [layer, visible] of savedVisibility) layer.visible = visible;
-      if (savedViewpoint) await this.view.goTo(savedViewpoint, { animate: false }).catch(() => undefined);
+      exportView?.destroy();
+      exportMap.destroy();
+      container.remove();
     }
   }
 
@@ -756,7 +854,7 @@ export class PolygonGroupQueryController {
     return [...codeCounts.entries()].sort((x, y) => y[1] - x[1])[0]?.[0];
   }
 
-  private async buildTablePage(onProgress?: (message: string) => void) {
+  private async buildTableData(onProgress?: (message: string) => void) {
     const a = this.analysis!;
     const { features, nameField, colors, geometries } = await this.discoverZones();
     const zoneColumns = buildZoneColumns(features, nameField);
@@ -819,29 +917,19 @@ export class PolygonGroupQueryController {
       { label: "התראות מגורמים סמוכים", cells: perZone.map((z) => z.adjacent), link: "alert" },
     ];
 
-    const bottomNotes: string[] = ["תכניות בניין עיר ומסמכי מדיניות מאושרים ובתכנון: (1) _____ (2) _____"];
-    if (shown.length === 0) bottomNotes.push("לא נמצאו ישויות בשכבות אזורי הייעוד בתחום שנבחר, או שלא זוהה שדה שם.");
-    if (zoneColumns.length > shown.length) bottomNotes.push(`מוצגים ${shown.length} אזורי הייעוד הנפוצים מתוך ${zoneColumns.length}.`);
-    const sources = plan.filter((r): r is ZonePlanResult => !!r && !!r.info.source);
-    if (sources.length) {
-      bottomNotes.push("מקור: תוכנית המתאר תא/5500 — " + sources.map((r) => `${r.info.zone} (${r.info.source})`).join("; "));
-    }
-    const fromLayer = merged.flatMap((m, i) => m.fromLayer.map((k) => `${shown[i].zone}: ${ZONE_ROWS.find((r) => r.key === k)?.label.split(" - ")[0]}`));
-    if (fromLayer.length) bottomNotes.push(`ערכים שלא נמצאו בתוכנית המתאר נלקחו משכבת אזורי הייעוד (${fromLayer.join("; ")})`);
-    const areaNotes = plan.find((r) => r && r.areaNotes.length)?.areaNotes ?? [];
-    if (areaCode && areaNotes.length) bottomNotes.push(`הוראות מיוחדות לאזור תכנון ${areaCode} (טבלה 5.4): ${areaNotes.join(" | ")}`);
-    if (errors.length) bottomNotes.push(`שגיאה בגישה ל-RAG, הוצגו נתוני השכבה: ${[...new Set(errors)][0]}`);
-    bottomNotes.push(`תוצר אוטומטי לפי ${a.mode === "boundary" ? "גבול התכנית" : "הפוליגון שנבחר"} + באפר ${QUERY_BUFFER_METERS} מ׳ | ${new Date().toLocaleDateString("he-IL")}`);
+    const warnings: string[] = [];
+    if (zoneColumns.length > shown.length) warnings.push(`מוצגים ${shown.length} אזורי הייעוד הנפוצים מתוך ${zoneColumns.length}.`);
+    if (errors.length) warnings.push(`שגיאה בגישה ל-RAG, הוצגו נתוני השכבה: ${[...new Set(errors)][0]}`);
+    if (warnings.length) this.onError(warnings.join("\n"));
 
-    return composeTablePage({
+    return {
       columns,
       rows,
       topNotes: [
         "* ההוראות המפורטות בטבלה מטה מהוות תמצית של ההנחיות לתחום הנבחר. ככל ההוראות המחייבות מפורטות במסמכי תכנית המתאר",
         "** ההתראות המפורטות מטה עשויות לשנות באופן מקומי את ההנחיות הכלליות המוצגות בטבלה",
       ],
-      bottomNotes,
-    });
+    };
   }
 }
 

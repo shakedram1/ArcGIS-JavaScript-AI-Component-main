@@ -28,9 +28,9 @@ const WELCOME_PARTS = [
 const ASSISTANT_FIRST_MESSAGE = `${WELCOME_GREETING}\n\n${WELCOME_PARTS[0]} ${WELCOME_PARTS[1]}\n${WELCOME_PARTS[2]}\n${WELCOME_PARTS[3]}`;
 const ASSISTANT_FIRST_MESSAGE_ID = "ta5500-welcome";
 const ASSISTANT_SUGGESTED_PROMPTS = [
-  "אילו שכבות יש במפה?",
   "מה הוראות התכנית לאזור תכנון 301?",
   "תמצא לי את סעיף 5.4 בהוראות התכנית",
+  "מה הוראות תכנית המתאר לפוליגון ששרטטתי?"
 ];
 
 interface AssistantElement extends HTMLElement {

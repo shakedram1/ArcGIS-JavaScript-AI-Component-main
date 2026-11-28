@@ -29,7 +29,6 @@ export function PolygonQueryPanel({ mapElementRef, isMapReady, webMapId, childre
   const [minimized, setMinimized] = useState(false);
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
   const dragRef = useRef<{ dx: number; dy: number } | null>(null);
-  const [visibility, setVisibility] = useState<Record<string, boolean>>({});
 
   const runExport = async () => {
     const controller = controllerRef.current;
@@ -53,18 +52,15 @@ export function PolygonQueryPanel({ mapElementRef, isMapReady, webMapId, childre
       view,
       (r) => {
         const displayResult = controller.getDisplayResult(r);
-        const nextVisibility = controller.getVisibility();
         setResult(displayResult);
         setError(null);
-        setVisibility(nextVisibility);
       },
       setBusy,
       (message) => {
         setError(message);
-        setMinimized(false);
+        if (message) setMinimized(false);
       },
       setDrawing,
-      (key, visible) => setVisibility((prev) => ({ ...prev, [key]: visible })),
       setPolygonExists,
     );
     controllerRef.current = controller;
@@ -103,14 +99,14 @@ export function PolygonQueryPanel({ mapElementRef, isMapReady, webMapId, childre
     setMinimized(false);
   };
 
-  const toggleLayer = (id: string, visible: boolean) => {
-    controllerRef.current?.setLayerVisible(id, visible);
-    setVisibility((prev) => ({ ...prev, [id]: visible }));
-  };
-
-  const toggleGroup = (key: string, visible: boolean) => {
-    controllerRef.current?.setGroupVisible(key, visible);
-    setVisibility((prev) => ({ ...prev, [key]: visible }));
+  const openLayerPopup = async (id: string) => {
+    setError(null);
+    try {
+      await controllerRef.current?.openLayerPopup(id);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : String(error));
+      setMinimized(false);
+    }
   };
 
   const onHeaderPointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -202,40 +198,25 @@ export function PolygonQueryPanel({ mapElementRef, isMapReady, webMapId, childre
                 תוצאות ל{result.mode === "boundary" ? "גבול התכנית" : "פוליגון"} + באפר {QUERY_BUFFER_METERS} מ׳
               </p>
               {result.groups.map((g) => (
-                <details key={g.key} className="pq-group" open={g.found && g.layers.some((l) => l.count > 0)}>
+                <details key={g.key} className="pq-group" open={g.key === "zoning"}>
                   <summary>
                     {g.label}
                     {g.found && <span className="pq-badge">{g.layers.filter((l) => l.count > 0).length}</span>}
-                    {g.found && (
-                      <calcite-action
-                        icon={visibility[g.key] ? "view-visible" : "view-hide"}
-                        text={`${visibility[g.key] ? "הסתרת" : "הצגת"} ${g.label}`}
-                        title={`${visibility[g.key] ? "הסתרת" : "הצגת"} ${g.label}`}
-                        scale="s"
-                        disabled={working ? true : undefined}
-                        onClick={(event: React.MouseEvent) => {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          toggleGroup(g.key, !visibility[g.key]);
-                        }}
-                      />
-                    )}
                   </summary>
                   {!g.found && <p className="pq-empty">לא נמצאה קבוצת שכבות בשם זה במפה</p>}
                   {g.found && g.layers.length === 0 && <p className="pq-empty">אין שכבות בקבוצה</p>}
                   {g.layers.map((l) => (
-                    <div key={l.id} className={`pq-layer${l.count === 0 ? " pq-layer--none" : ""}`}>
+                    <button
+                      key={l.id}
+                      type="button"
+                      className={`pq-layer${l.count === 0 ? " pq-layer--none" : ""}`}
+                      disabled={l.count === 0 || busy}
+                      title={l.count > 0 ? `הצגת הרשומות החותכות: ${l.title}` : undefined}
+                      onClick={() => void openLayerPopup(l.id)}
+                    >
                       <span className="pq-layer-title">{l.title}</span>
                       <span className="pq-count">{l.count}</span>
-                      <calcite-action
-                        icon={visibility[l.id] ? "view-visible" : "view-hide"}
-                        text={`${visibility[l.id] ? "הסתרת" : "הצגת"} ${l.title}`}
-                        title={`${visibility[l.id] ? "הסתרת" : "הצגת"} ${l.title}`}
-                        scale="s"
-                        disabled={working ? true : undefined}
-                        onClick={() => toggleLayer(l.id, !visibility[l.id])}
-                      />
-                    </div>
+                    </button>
                   ))}
                 </details>
               ))}

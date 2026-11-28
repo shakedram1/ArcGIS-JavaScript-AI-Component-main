@@ -21,7 +21,6 @@ import "@esri/calcite-components/components/calcite-option";
 import "@esri/calcite-components/components/calcite-notice";
 import "@esri/calcite-components/components/calcite-chip";
 import "@arcgis/map-components/components/arcgis-map";
-import "@arcgis/map-components/components/arcgis-zoom";
 import "@arcgis/map-components/components/arcgis-home";
 import "@arcgis/map-components/components/arcgis-expand";
 import "@arcgis/map-components/components/arcgis-legend";

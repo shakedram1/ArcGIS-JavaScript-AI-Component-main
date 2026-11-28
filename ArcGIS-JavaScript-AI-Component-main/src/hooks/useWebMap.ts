@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import WebMap from "@arcgis/core/WebMap";
 import { fetchPortalItemTitle, getCredential } from "../utils/arcgisOnline";
+import { DEFAULT_LIVE_MAP_SCALE } from "../utils/mapScale";
+import { captureLayerVisibility, restoreLayerVisibility } from "../utils/layerVisibility";
+import { clearMapFocus, getView } from "../ta5500/mapFocus";
 
 const LAST_WEBMAP_STORAGE_KEY = "arcgis-assistant:last-webmap";
 
@@ -40,6 +43,8 @@ export interface WebMapState {
   setInputWebMapId: (value: string) => void;
   loadMap: (id: string) => void;
   clearMap: () => void;
+  resetLayerVisibility: () => void;
+  canResetLayerVisibility: boolean;
 }
 
 export function useWebMap(
@@ -53,6 +58,7 @@ export function useWebMap(
   const [isMapReady, setIsMapReady] = useState(false);
   const [mapHasOperationalData, setMapHasOperationalData] = useState(false);
   const [mapLoadError, setMapLoadError] = useState<string | null>(null);
+  const [initialLayerVisibility, setInitialLayerVisibility] = useState<ReturnType<typeof captureLayerVisibility> | null>(null);
 
   const mapElementRef = useRef<HTMLElement & Record<string, unknown>>(null);
   const homeElementRef = useRef<HTMLElement & Record<string, unknown>>(null);
@@ -74,8 +80,20 @@ export function useWebMap(
     setIsMapReady(false);
     setMapHasOperationalData(false);
     setMapLoadError(null);
+    setInitialLayerVisibility(null);
     autoCheckedMapIdRef.current = null;
   }, []);
+
+  const resetLayerVisibility = useCallback(() => {
+    if (!initialLayerVisibility) return;
+    const view = getView();
+    if (!view) {
+      console.error("Cannot reset layer visibility before the map view is ready.");
+      return;
+    }
+    clearMapFocus(view);
+    restoreLayerVisibility(initialLayerVisibility);
+  }, [initialLayerVisibility]);
 
   // Restore last map from localStorage on sign-in, falling back to the configured default
   useEffect(() => {
@@ -101,6 +119,7 @@ export function useWebMap(
     setIsMapReady(false);
     setMapHasOperationalData(false);
     setMapLoadError(null);
+    setInitialLayerVisibility(null);
   }, [webMapId]);
 
   // Wire up the arcgis-map element once webMapId is set
@@ -132,6 +151,14 @@ export function useWebMap(
     mapElement.addEventListener("arcgisViewReadyChange", handleViewReady);
     mapElement.addEventListener("arcgisViewReadyError", handleError);
     mapElement.addEventListener("arcgisLoadError", handleError);
+
+    void requestedMap.loadAll().then(() => {
+      if (cancelled) return;
+      const visibility = captureLayerVisibility(requestedMap.layers);
+      setInitialLayerVisibility(visibility);
+    }, (error: unknown) => {
+      if (!cancelled) console.error("Failed to capture initial layer visibility:", error);
+    });
 
     // Polling fallback for edge cases where the event already fired
     const poll = async () => {
@@ -180,7 +207,7 @@ export function useWebMap(
     };
   }, [webMapId, isMapReady]);
 
-  // Sync home button viewpoint to the saved map viewpoint
+  // Use the saved map center at the app's default scale for the Home viewpoint.
   useEffect(() => {
     const mapElement = mapElementRef.current;
     const homeElement = homeElementRef.current;
@@ -192,12 +219,19 @@ export function useWebMap(
     void (async () => {
       try {
         await view.when();
+        view.constraints.snapToZoom = false;
         const map = view.map;
         if (typeof map?.load === "function") await map.load();
         const target = resolveSavedWebMapNavigationTarget(map);
         if (target) await view.goTo(target, { animate: false });
-      } catch {
-        // Navigation timing noise — ignore
+        await view.goTo(
+          { center: view.center, scale: DEFAULT_LIVE_MAP_SCALE },
+          { animate: false },
+        );
+      } catch (error) {
+        if (cancelled || (error instanceof Error && error.name === "AbortError")) return;
+        console.error("Failed to apply the default map viewpoint:", error);
+        return;
       }
       if (cancelled) return;
       const vp = view.viewpoint;
@@ -237,5 +271,7 @@ export function useWebMap(
     setInputWebMapId,
     loadMap,
     clearMap,
+    resetLayerVisibility,
+    canResetLayerVisibility: initialLayerVisibility !== null,
   };
 }

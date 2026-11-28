@@ -41,11 +41,17 @@ Most of this app has been vibe coded with various coding agents. Review the code
 
 - Sign in with ArcGIS and load an existing WebMap or create a new one.
 - Use built-in map-aware assistant tools for navigation and data exploration.
+- Live zoom buttons and the mouse wheel move to the adjacent configured scale in the requested direction, including when navigation leaves the map between stops. Zoom controls are disabled only at their respective scale limits.
 - Use MCP-backed tools for external workflows such as weather, catalog, or custom server tasks.
 - Render MCP geography on the map when results include places, ranked city lists, or bounding boxes — each map pin shows a popup sourced from the specific article or record that mentioned that place, not a generic summary.
 - Create and manage hosted feature layers from assistant results.
 - Customise the app header and chat panel via the theme editor (`?mode=edit`) — changes persist across browser refreshes via `localStorage`.
 - Collapse the chat without clearing its conversation, or resize it from its left edge (also using the arrow keys). App dialogs can be dragged by their headers.
+- Draw a polygon to count planning records intersecting it and its 100 m buffer without filtering records out of the live map. Click a layer/count row to browse those records in the layer's existing map popup; visibility remains controlled by the map's layer list. Drawing, analyzing, clearing, or starting a replacement polygon preserves current layer visibility.
+- Reset layer visibility with the map's reset button, clearing assistant focus filters/effects and restoring the initially loaded WebMap visibility for groups and nested layers. Authored definitions and symbology, the viewpoint, and the drawn polygon are preserved.
+- Feature popups opened from either the map or polygon results can be moved by dragging their title or the empty space in the top record-navigation bar. Navigation buttons remain clickable. They have no connector to the selected geometry; the polygon-results panel can also be dragged by its header. Clearing or replacing the polygon closes the map popup.
+- Polygon-result popups load at most 50 full records at a time. Results of 50 or fewer retain the usual popup without paging controls. Larger results show the current page and full intersection count, with previous/next-page actions in the native More menu; the usual record navigation works within each page. Closing the popup, inspecting another layer, or clearing the polygon cancels pending paging requests.
+- Export the planning-info PDF using a temporary hidden map with independently cloned groups and polygon graphics. Each group snapshot enables all its layers, including nested map-service sublayers, without polygon filtering or layer scale restrictions; the live map stays unchanged during export. All pages are landscape A4: a five-map overview is followed by the table on the right and a larger zoning map on the left. Long tables continue on additional A4 pages with repeated headers and the map alongside; no notes are printed below the table. Export warnings are shown in the polygon-results panel.
 
 ## Local Development Requirements
 
