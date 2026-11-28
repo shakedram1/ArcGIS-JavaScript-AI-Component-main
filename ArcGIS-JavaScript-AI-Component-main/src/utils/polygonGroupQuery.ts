@@ -14,11 +14,8 @@ import Extent from "@arcgis/core/geometry/Extent";
 import type Polygon from "@arcgis/core/geometry/Polygon";
 import {
   CARD_ASPECT,
-  PAGE_H,
-  PAGE_W,
   composeCardsPage,
-  composeMapPage,
-  composeTablePage,
+  composeTablePages,
   downloadBytes,
   jpegsToPdf,
   type MapCard,
@@ -502,7 +499,7 @@ export class PolygonGroupQueryController {
   // ── Planning-info sheet (PDF) ──────────────────────────────────────────────
 
   /**
-   * One PDF with a five-group map overview, the zone table, and a full-page zoning map.
+   * Landscape A4 overview followed by readable table sections beside a larger zoning map.
    * Captures cloned groups in a hidden view without changing the live map.
    */
   async exportInfoSheet(onProgress?: (message: string) => void): Promise<void> {
@@ -511,7 +508,6 @@ export class PolygonGroupQueryController {
     if (!this.groupLayerByKey.get("zoning")) throw new Error("לא נמצאה קבוצת שכבות 'אזורי ייעוד' במפה");
     if (!a.polygon.extent) throw new Error("לא ניתן לחשב את תחום האזור");
 
-    const pageFrame = this.frameFor(PAGE_W / PAGE_H);
     const cardFrame = this.frameFor(CARD_ASPECT);
 
     const exportGroups = new Map(
@@ -598,17 +594,22 @@ export class PolygonGroupQueryController {
       if (snapshotScale === undefined) throw new Error("לא ניתן לחשב קנה מידה לתמונות המפה");
       const page1 = await composeCardsPage(cards, snapshotScale);
 
-      const page2 = await this.buildTablePage(onProgress);
+      const table = await this.buildTableData(onProgress);
 
       onProgress?.("מצלם: אזורי ייעוד");
-      const zoningScale = await showOnly("zoning", pageFrame);
-      const page3 = await composeMapPage({
-        title: "אזורי ייעוד",
-        screenshotDataUrl: await shoot(),
-        scale: zoningScale,
+      const zoningScale = await showOnly("zoning", cardFrame);
+      const zoningScreenshot = await shoot();
+      const tablePages = await composeTablePages({
+        ...table,
+        map: {
+          title: "אזורי ייעוד",
+          screenshotDataUrl: zoningScreenshot,
+          scale: zoningScale,
+        },
       });
 
-      downloadBytes(jpegsToPdf([page1, page2, page3]), "דף מידע מתארי.pdf");
+      const pdf = jpegsToPdf([page1, ...tablePages]);
+      downloadBytes(pdf, "דף מידע מתארי.pdf");
     } finally {
       exportView?.destroy();
       exportMap.destroy();
@@ -800,7 +801,7 @@ export class PolygonGroupQueryController {
     return [...codeCounts.entries()].sort((x, y) => y[1] - x[1])[0]?.[0];
   }
 
-  private async buildTablePage(onProgress?: (message: string) => void) {
+  private async buildTableData(onProgress?: (message: string) => void) {
     const a = this.analysis!;
     const { features, nameField, colors, geometries } = await this.discoverZones();
     const zoneColumns = buildZoneColumns(features, nameField);
@@ -863,29 +864,19 @@ export class PolygonGroupQueryController {
       { label: "התראות מגורמים סמוכים", cells: perZone.map((z) => z.adjacent), link: "alert" },
     ];
 
-    const bottomNotes: string[] = ["תכניות בניין עיר ומסמכי מדיניות מאושרים ובתכנון: (1) _____ (2) _____"];
-    if (shown.length === 0) bottomNotes.push("לא נמצאו ישויות בשכבות אזורי הייעוד בתחום שנבחר, או שלא זוהה שדה שם.");
-    if (zoneColumns.length > shown.length) bottomNotes.push(`מוצגים ${shown.length} אזורי הייעוד הנפוצים מתוך ${zoneColumns.length}.`);
-    const sources = plan.filter((r): r is ZonePlanResult => !!r && !!r.info.source);
-    if (sources.length) {
-      bottomNotes.push("מקור: תוכנית המתאר תא/5500 — " + sources.map((r) => `${r.info.zone} (${r.info.source})`).join("; "));
-    }
-    const fromLayer = merged.flatMap((m, i) => m.fromLayer.map((k) => `${shown[i].zone}: ${ZONE_ROWS.find((r) => r.key === k)?.label.split(" - ")[0]}`));
-    if (fromLayer.length) bottomNotes.push(`ערכים שלא נמצאו בתוכנית המתאר נלקחו משכבת אזורי הייעוד (${fromLayer.join("; ")})`);
-    const areaNotes = plan.find((r) => r && r.areaNotes.length)?.areaNotes ?? [];
-    if (areaCode && areaNotes.length) bottomNotes.push(`הוראות מיוחדות לאזור תכנון ${areaCode} (טבלה 5.4): ${areaNotes.join(" | ")}`);
-    if (errors.length) bottomNotes.push(`שגיאה בגישה ל-RAG, הוצגו נתוני השכבה: ${[...new Set(errors)][0]}`);
-    bottomNotes.push(`תוצר אוטומטי לפי ${a.mode === "boundary" ? "גבול התכנית" : "הפוליגון שנבחר"} + באפר ${QUERY_BUFFER_METERS} מ׳ | ${new Date().toLocaleDateString("he-IL")}`);
+    const warnings: string[] = [];
+    if (zoneColumns.length > shown.length) warnings.push(`מוצגים ${shown.length} אזורי הייעוד הנפוצים מתוך ${zoneColumns.length}.`);
+    if (errors.length) warnings.push(`שגיאה בגישה ל-RAG, הוצגו נתוני השכבה: ${[...new Set(errors)][0]}`);
+    if (warnings.length) this.onError(warnings.join("\n"));
 
-    return composeTablePage({
+    return {
       columns,
       rows,
       topNotes: [
         "* ההוראות המפורטות בטבלה מטה מהוות תמצית של ההנחיות לתחום הנבחר. ככל ההוראות המחייבות מפורטות במסמכי תכנית המתאר",
         "** ההתראות המפורטות מטה עשויות לשנות באופן מקומי את ההנחיות הכלליות המוצגות בטבלה",
       ],
-      bottomNotes,
-    });
+    };
   }
 }
 

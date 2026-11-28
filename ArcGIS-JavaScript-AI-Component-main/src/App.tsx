@@ -255,6 +255,8 @@ export default function App() {
                 mapElementRef={webMap.mapElementRef}
                 homeElementRef={webMap.homeElementRef}
                 onTogglePdf={() => setShowPdfViewer((open) => !open)}
+                onResetLayerVisibility={webMap.resetLayerVisibility}
+                canResetLayerVisibility={webMap.canResetLayerVisibility}
               >
                 {controls}
               </MapView>

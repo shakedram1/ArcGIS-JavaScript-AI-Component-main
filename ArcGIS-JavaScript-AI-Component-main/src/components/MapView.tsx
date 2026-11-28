@@ -15,6 +15,8 @@ interface MapViewProps {
   mapElementRef: React.RefObject<HTMLElement & Record<string, unknown>>;
   homeElementRef: React.RefObject<HTMLElement & Record<string, unknown>>;
   onTogglePdf: () => void; // nb_changed 2026-11-16: opens/closes the TA5500 PDF viewer window
+  onResetLayerVisibility: () => void;
+  canResetLayerVisibility: boolean;
   children?: React.ReactNode;
 }
 
@@ -23,7 +25,7 @@ interface MapViewProps {
  * Also manages mutual-exclusion between the expand widgets so that
  * opening one automatically collapses the others.
  */
-export function MapView({ webMapId, mapElementRef, homeElementRef, onTogglePdf, children }: MapViewProps) { // nb_changed 2026-11-16: + onTogglePdf
+export function MapView({ webMapId, mapElementRef, homeElementRef, onTogglePdf, onResetLayerVisibility, canResetLayerVisibility, children }: MapViewProps) { // nb_changed 2026-11-16: + onTogglePdf
   const [scale, setScale] = React.useState<number | null>(null);
   const layersExpandRef = React.useRef<HTMLElement & { expanded?: boolean }>(null);
   const basemapExpandRef = React.useRef<HTMLElement & { expanded?: boolean }>(null);
@@ -247,6 +249,15 @@ export function MapView({ webMapId, mapElementRef, homeElementRef, onTogglePdf, 
       >
         <arcgis-layer-list />
       </arcgis-expand>
+      <div slot="top-left" className="pdf-toggle">
+        <calcite-action
+          icon="reset"
+          text="החזרת נראות השכבות למצב ההתחלתי"
+          title="החזרת נראות השכבות למצב ההתחלתי"
+          disabled={!canResetLayerVisibility ? true : undefined}
+          onClick={onResetLayerVisibility}
+        />
+      </div>
       <arcgis-expand
         ref={legendExpandRef as React.Ref<any>}
         slot="top-left"

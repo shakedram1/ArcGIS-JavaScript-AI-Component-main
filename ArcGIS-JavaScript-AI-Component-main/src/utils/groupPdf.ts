@@ -7,12 +7,12 @@ export interface PdfPageImage {
 }
 
 /**
- * Minimal multi-page PDF writer: each page is one JPEG filling the page (A4-landscape width,
- * height follows the image aspect ratio). Text is drawn onto the canvas first (the browser
+ * Minimal multi-page PDF writer: each JPEG fits a landscape A4 page. Text is drawn onto the canvas first (the browser
  * shapes Hebrew/RTL correctly), so no PDF font embedding is needed.
  */
 export function jpegsToPdf(pages: PdfPageImage[]): Uint8Array {
-  const pageW = 842;
+  const pageW = 297 * 72 / 25.4;
+  const pageH = 210 * 72 / 25.4;
   const enc = new TextEncoder();
   const chunks: Uint8Array[] = [];
   const offsets: number[] = [];
@@ -38,22 +38,24 @@ export function jpegsToPdf(pages: PdfPageImage[]): Uint8Array {
     push(`<< /Type /Pages /Kids [${kids}] /Count ${pages.length} >>`);
   });
   pages.forEach((pg, i) => {
-    const pageH = Math.round((pageW * pg.height) / pg.width);
     obj(pageId(i), () =>
       push(
         `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW} ${pageH}] ` +
-          `/Resources << /XObject << /Im0 ${pageId(i) + 1} 0 R >> >> /Contents ${pageId(i) + 2} 0 R >>`,
+        `/Resources << /XObject << /Im0 ${pageId(i) + 1} 0 R >> >> /Contents ${pageId(i) + 2} 0 R >>`,
       ),
     );
     obj(pageId(i) + 1, () => {
       push(
         `<< /Type /XObject /Subtype /Image /Width ${pg.width} /Height ${pg.height} ` +
-          `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${pg.jpeg.length} >>\nstream\n`,
+        `/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${pg.jpeg.length} >>\nstream\n`,
       );
       push(pg.jpeg);
       push("\nendstream");
     });
-    const content = `q ${pageW} 0 0 ${pageH} 0 0 cm /Im0 Do Q`;
+    const scale = Math.min(pageW / pg.width, pageH / pg.height);
+    const width = pg.width * scale;
+    const height = pg.height * scale;
+    const content = `q ${width} 0 0 ${height} ${(pageW - width) / 2} ${(pageH - height) / 2} cm /Im0 Do Q`;
     obj(pageId(i) + 2, () => push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`));
   });
 
@@ -87,8 +89,8 @@ export function downloadBytes(bytes: Uint8Array, filename: string, mime = "appli
 
 const FONT = "Arial, 'Segoe UI', sans-serif";
 export const PAGE_W = 1600;
-export const PAGE_H = 900;
-/** Width / height of the map cards on page 2 (portrait). */
+export const PAGE_H = Math.round(PAGE_W * 210 / 297);
+/** Width / height of portrait map panels. */
 export const CARD_ASPECT = 0.8;
 
 function loadImage(src: string): Promise<HTMLImageElement> {
@@ -126,49 +128,6 @@ function drawCover(ctx: CanvasRenderingContext2D, img: HTMLImageElement, x: numb
   ctx.drawImage(img, (img.width - sw) / 2, (img.height - sh) / 2, sw, sh, x, y, w, h);
 }
 
-/** Full-bleed map page with a north arrow and scale text. */
-export async function composeMapPage(input: { title: string; screenshotDataUrl: string; scale: number }): Promise<PdfPageImage> {
-  const img = await loadImage(input.screenshotDataUrl);
-  const { canvas, ctx } = makeCanvas(PAGE_W, PAGE_H);
-  drawCover(ctx, img, 0, 0, PAGE_W, PAGE_H);
-
-  // Title tag (top right)
-  ctx.font = `bold 34px ${FONT}`;
-  const tw = ctx.measureText(input.title).width + 56;
-  ctx.fillStyle = "rgba(255,255,255,0.92)";
-  ctx.fillRect(PAGE_W - 24 - tw, 24, tw, 62);
-  ctx.fillStyle = "#0079c1";
-  ctx.fillRect(PAGE_W - 24 - tw, 24, 8, 62);
-  ctx.fillStyle = "#1b1b1b";
-  ctx.fillText(input.title, PAGE_W - 24 - 28, 55);
-
-  // North arrow (top left)
-  ctx.save();
-  ctx.fillStyle = "#000";
-  ctx.font = `bold 34px serif`;
-  ctx.textAlign = "center";
-  ctx.fillText("N", 52, 38);
-  ctx.beginPath();
-  ctx.moveTo(52, 56);
-  ctx.lineTo(70, 130);
-  ctx.lineTo(52, 116);
-  ctx.lineTo(34, 130);
-  ctx.closePath();
-  ctx.fill();
-  ctx.restore();
-
-  // Scale (bottom left)
-  ctx.fillStyle = "rgba(255,255,255,0.85)";
-  ctx.fillRect(16, PAGE_H - 86, 190, 70);
-  ctx.fillStyle = "#111";
-  ctx.textAlign = "left";
-  ctx.font = `26px ${FONT}`;
-  ctx.fillText("קנה מידה", 28, PAGE_H - 62);
-  ctx.fillText(formatMapScale(input.scale), 28, PAGE_H - 32);
-
-  return toPage(canvas);
-}
-
 export interface MapCard {
   title: string;
   /** null when the group does not exist in the map */
@@ -187,7 +146,7 @@ export async function composeCardsPage(cards: MapCard[], scale: number): Promise
   const cardH = Math.round(cardW / CARD_ASPECT);
   const totalW = cardW * n + gap * (n - 1);
   const left = (PAGE_W - totalW) / 2;
-  const top = 250;
+  const top = (PAGE_H - cardH) / 2;
 
   for (const [i, card] of cards.entries()) {
     const x = left + totalW - cardW - i * (cardW + gap); // RTL: index 0 at the right
@@ -250,13 +209,25 @@ function wrapLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number
   const out: string[] = [];
   for (const para of text.split("\n")) {
     let line = "";
-    for (const word of para.split(/\s+/).filter(Boolean)) {
-      const next = line ? `${line} ${word}` : word;
-      if (line && ctx.measureText(next).width > maxWidth) {
-        out.push(line);
-        line = word;
-      } else {
-        line = next;
+    for (const token of para.split(/\s+/).filter(Boolean)) {
+      const words: string[] = [];
+      let part = "";
+      for (const char of token) {
+        if (part && ctx.measureText(part + char).width > maxWidth) {
+          words.push(part);
+          part = "";
+        }
+        part += char;
+      }
+      if (part) words.push(part);
+      for (const word of words) {
+        const next = line ? `${line} ${word}` : word;
+        if (line && ctx.measureText(next).width > maxWidth) {
+          out.push(line);
+          line = word;
+        } else {
+          line = next;
+        }
       }
     }
     out.push(line);
@@ -264,142 +235,194 @@ function wrapLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number
   return out;
 }
 
-/** Page like sketch page 5: footnotes, a zone-by-attribute table, then the notes line. */
-export async function composeTablePage(input: {
+interface WrappedTableRow {
+  label: string[];
+  cells: string[][];
+  link?: "use" | "alert";
+}
+
+export function paginateTableRows(
+  rows: WrappedTableRow[],
+  availableHeight: number,
+  lineHeight: number,
+  padding: number,
+): WrappedTableRow[][] {
+  const maxLines = Math.floor((availableHeight - padding * 2) / lineHeight);
+  if (maxLines < 1) throw new Error("אין מספיק מקום לטבלה בעמוד A4");
+  const pages: WrappedTableRow[][] = [];
+  let page: WrappedTableRow[] = [];
+  let used = 0;
+  for (const row of rows) {
+    const lines = Math.max(row.label.length, ...row.cells.map((cell) => cell.length));
+    for (let start = 0; start < lines; start += maxLines) {
+      const part = {
+        label: row.label.length <= maxLines ? row.label : row.label.slice(start, start + maxLines),
+        cells: row.cells.map((cell) => cell.slice(start, start + maxLines)),
+        link: row.link,
+      };
+      const height = Math.max(part.label.length, ...part.cells.map((cell) => cell.length)) * lineHeight + padding * 2;
+      if (page.length && used + height > availableHeight) {
+        pages.push(page);
+        page = [];
+        used = 0;
+      }
+      page.push(part);
+      used += height;
+    }
+  }
+  if (page.length || !pages.length) pages.push(page);
+  return pages;
+}
+
+/** Readable A4 table sections on the right, with a larger zoning map on the left. */
+export async function composeTablePages(input: {
   columns: TableColumn[];
   rows: TableRow[];
   topNotes: string[];
-  bottomNotes: string[];
-}): Promise<PdfPageImage> {
-  const margin = 50;
-  const labelW = 260;
+  map: { title: string; screenshotDataUrl: string; scale: number };
+}): Promise<PdfPageImage[]> {
+  const margin = 40;
+  const mapW = 540;
+  const mapH = mapW / CARD_ASPECT;
+  const tableW = PAGE_W - margin * 2 - mapW - 40;
+  const labelW = 220;
   const colCount = Math.max(input.columns.length, 1);
-  const colW = Math.floor((PAGE_W - margin * 2 - labelW) / colCount);
+  const colW = (tableW - labelW) / colCount;
   const lineH = 28;
   const pad = 12;
   const font = `22px ${FONT}`;
 
-  // Measure first so the page can grow with the content.
   const probe = makeCanvas(10, 10).ctx;
   probe.font = font;
-  const rowHeights = input.rows.map((r) => {
-    const lines = Math.max(
-      wrapLines(probe, r.label, labelW - pad * 2).length,
-      ...r.cells.map((c) => wrapLines(probe, c, colW - pad * 2).length),
-    );
-    return lines * lineH + pad * 2;
-  });
-  const headerH = 60;
+  const wrappedRows = input.rows.map((row) => ({
+    label: wrapLines(probe, row.label, labelW - pad * 2),
+    cells: row.cells.map((cell) => wrapLines(probe, cell, colW - pad * 2)),
+    link: row.link,
+  }));
+  probe.font = `bold 26px ${FONT}`;
+  const titles = input.columns.map((column) => wrapLines(probe, column.title, colW - pad * 2));
+  const headerH = Math.max(2, ...titles.map((lines) => lines.length)) * lineH + pad * 2;
   probe.font = `20px ${FONT}`;
-  const notesH = (arr: string[]) =>
-    arr.reduce((h, n) => h + wrapLines(probe, n, PAGE_W - margin * 2).length * 26, 0) + (arr.length ? 20 : 0);
-  const topH = notesH(input.topNotes);
-  const bottomH = notesH(input.bottomNotes);
-  const tableH = headerH + rowHeights.reduce((a, b) => a + b, 0);
-  const height = Math.max(PAGE_H, 100 + topH + tableH + bottomH + 60);
+  const notes = input.topNotes.flatMap((note) => wrapLines(probe, note, tableW));
+  const tableTop = margin + notes.length * 26 + 20;
+  const sections = paginateTableRows(wrappedRows, PAGE_H - margin - tableTop - headerH, lineH, pad);
+  const mapImage = await loadImage(input.map.screenshotDataUrl);
+  const pages: PdfPageImage[] = [];
+  for (const section of sections) {
+    const { canvas, ctx } = makeCanvas(PAGE_W, PAGE_H);
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, PAGE_W, PAGE_H);
 
-  const { canvas, ctx } = makeCanvas(PAGE_W, height);
-  ctx.fillStyle = "#ffffff";
-  ctx.fillRect(0, 0, PAGE_W, height);
+    const mapTop = (PAGE_H - mapH) / 2;
+    drawCover(ctx, mapImage, margin, mapTop, mapW, mapH);
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#111";
+    ctx.font = `bold 30px ${FONT}`;
+    ctx.fillText(input.map.title, margin + mapW / 2, mapTop - 40);
+    ctx.font = `22px ${FONT}`;
+    ctx.fillText(formatMapScale(input.map.scale), margin + mapW / 2, mapTop + mapH + 36);
+    ctx.fillStyle = "rgba(255,255,255,0.85)";
+    ctx.fillRect(margin + 12, mapTop + 12, 52, 105);
+    ctx.fillStyle = "#111";
+    ctx.font = `bold 28px ${FONT}`;
+    ctx.fillText("N", margin + 38, mapTop + 32);
+    ctx.beginPath();
+    ctx.moveTo(margin + 38, mapTop + 48);
+    ctx.lineTo(margin + 53, mapTop + 104);
+    ctx.lineTo(margin + 38, mapTop + 92);
+    ctx.lineTo(margin + 23, mapTop + 104);
+    ctx.closePath();
+    ctx.fill();
 
-  let y = 50;
-  ctx.fillStyle = "#222";
-  ctx.font = `20px ${FONT}`;
-  for (const note of input.topNotes) {
-    for (const line of wrapLines(ctx, note, PAGE_W - margin * 2)) {
+    let y = margin + 13;
+    ctx.fillStyle = "#222";
+    ctx.font = `20px ${FONT}`;
+    ctx.textAlign = "right";
+    for (const line of notes) {
       ctx.fillText(line, PAGE_W - margin, y);
       y += 26;
     }
-  }
-  y += 20;
+    y = tableTop;
 
-  const right = PAGE_W - margin;
-  const cellX = (col: number) => right - labelW - (col + 1) * colW; // left edge of zone column `col`
+    const right = PAGE_W - margin;
+    const cellX = (col: number) => right - labelW - (col + 1) * colW; // left edge of zone column `col`
 
-  // Header row
-  ctx.fillStyle = "#d9d9d9";
-  ctx.fillRect(right - labelW, y, labelW, headerH);
-  ctx.fillStyle = "#111";
-  ctx.font = `bold 26px ${FONT}`;
-  ctx.textAlign = "center";
-  ctx.fillText("אזור ייעוד", right - labelW / 2, y + headerH / 2);
-  input.columns.forEach((c, i) => {
-    ctx.fillStyle = c.color;
-    ctx.fillRect(cellX(i), y, colW, headerH);
-    ctx.fillStyle = textOn(c.color);
-    ctx.fillText(c.title, cellX(i) + colW / 2, y + headerH / 2, colW - pad * 2);
-  });
-  y += headerH;
-
-  // Body: text centred in every cell, like the sketch. Link-style rows are underlined.
-  ctx.font = font;
-  ctx.textAlign = "center";
-  const drawCentered = (text: string, cx: number, top: number, boxH: number, maxW: number, link?: "use" | "alert") => {
-    const lines = wrapLines(ctx, text, maxW);
-    const start = top + (boxH - lines.length * lineH) / 2 + lineH / 2;
-    const underline = !!link && !EMPTY_CELL.test(text);
-    ctx.fillStyle = underline ? LINK_COLORS[link!] : "#111";
-    ctx.strokeStyle = ctx.fillStyle;
-    ctx.lineWidth = 1.5;
-    lines.forEach((line, li) => {
-      const ly = start + li * lineH;
-      ctx.fillText(line, cx, ly);
-      if (underline && line) {
-        const half = ctx.measureText(line).width / 2;
-        ctx.beginPath();
-        ctx.moveTo(cx - half, ly + 12);
-        ctx.lineTo(cx + half, ly + 12);
-        ctx.stroke();
-      }
+    // Header row
+    ctx.fillStyle = "#d9d9d9";
+    ctx.fillRect(right - labelW, y, labelW, headerH);
+    ctx.fillStyle = "#111";
+    ctx.font = `bold 26px ${FONT}`;
+    ctx.textAlign = "center";
+    ctx.fillText("אזור ייעוד", right - labelW / 2, y + headerH / 2);
+    input.columns.forEach((c, i) => {
+      ctx.fillStyle = c.color;
+      ctx.fillRect(cellX(i), y, colW, headerH);
+      ctx.fillStyle = textOn(c.color);
+      titles[i].forEach((line, index) => {
+        const start = y + (headerH - titles[i].length * lineH) / 2 + lineH / 2;
+        ctx.fillText(line, cellX(i) + colW / 2, start + index * lineH);
+      });
     });
-  };
-  input.rows.forEach((r, ri) => {
-    const h = rowHeights[ri];
-    ctx.fillStyle = "#f3f3f3";
-    ctx.fillRect(right - labelW, y, labelW, h);
-    ctx.strokeStyle = "#222";
-    ctx.lineWidth = 1.5;
-    ctx.strokeRect(right - labelW, y, labelW, h);
-    drawCentered(r.label, right - labelW / 2, y, h, labelW - pad * 2);
-    r.cells.forEach((cell, ci) => {
-      ctx.fillStyle = hexToTint(input.columns[ci]?.color ?? "#cccccc", input.columns[ci]?.hatch ? 0.15 : 0.3);
-      ctx.fillRect(cellX(ci), y, colW, h);
-      if (input.columns[ci]?.hatch) {
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(cellX(ci), y, colW, h);
-        ctx.clip();
-        ctx.strokeStyle = input.columns[ci].color;
-        ctx.lineWidth = 3;
-        for (let d = -h; d < colW; d += 14) {
+    y += headerH;
+
+    // Body: text centred in every cell, like the sketch. Link-style rows are underlined.
+    ctx.font = font;
+    ctx.textAlign = "center";
+    const drawCentered = (lines: string[], cx: number, top: number, boxH: number, link?: "use" | "alert") => {
+      const start = top + (boxH - lines.length * lineH) / 2 + lineH / 2;
+      const underline = !!link && !EMPTY_CELL.test(lines.join("\n"));
+      ctx.fillStyle = underline ? LINK_COLORS[link!] : "#111";
+      ctx.strokeStyle = ctx.fillStyle;
+      ctx.lineWidth = 1.5;
+      lines.forEach((line, li) => {
+        const ly = start + li * lineH;
+        ctx.fillText(line, cx, ly);
+        if (underline && line) {
+          const half = ctx.measureText(line).width / 2;
           ctx.beginPath();
-          ctx.moveTo(cellX(ci) + d, y + h);
-          ctx.lineTo(cellX(ci) + d + h, y);
+          ctx.moveTo(cx - half, ly + 12);
+          ctx.lineTo(cx + half, ly + 12);
           ctx.stroke();
         }
-        ctx.restore();
-      }
+      });
+    };
+    section.forEach((r) => {
+      const h = Math.max(r.label.length, ...r.cells.map((cell) => cell.length)) * lineH + pad * 2;
+      ctx.fillStyle = "#f3f3f3";
+      ctx.fillRect(right - labelW, y, labelW, h);
       ctx.strokeStyle = "#222";
       ctx.lineWidth = 1.5;
-      ctx.strokeRect(cellX(ci), y, colW, h);
-      drawCentered(cell, cellX(ci) + colW / 2, y, h, colW - pad * 2, r.link);
+      ctx.strokeRect(right - labelW, y, labelW, h);
+      drawCentered(r.label, right - labelW / 2, y, h);
+      r.cells.forEach((cell, ci) => {
+        ctx.fillStyle = hexToTint(input.columns[ci]?.color ?? "#cccccc", input.columns[ci]?.hatch ? 0.15 : 0.3);
+        ctx.fillRect(cellX(ci), y, colW, h);
+        if (input.columns[ci]?.hatch) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(cellX(ci), y, colW, h);
+          ctx.clip();
+          ctx.strokeStyle = input.columns[ci].color;
+          ctx.lineWidth = 3;
+          for (let d = -h; d < colW; d += 14) {
+            ctx.beginPath();
+            ctx.moveTo(cellX(ci) + d, y + h);
+            ctx.lineTo(cellX(ci) + d + h, y);
+            ctx.stroke();
+          }
+          ctx.restore();
+        }
+        ctx.strokeStyle = "#222";
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(cellX(ci), y, colW, h);
+        drawCentered(cell, cellX(ci) + colW / 2, y, h, r.link);
+      });
+      y += h;
     });
-    y += h;
-  });
-  ctx.textAlign = "right";
-
-  // Bottom notes
-  y += 30;
-  ctx.fillStyle = "#222";
-  ctx.font = `20px ${FONT}`;
-  ctx.textAlign = "right";
-  for (const note of input.bottomNotes) {
-    for (const line of wrapLines(ctx, note, PAGE_W - margin * 2)) {
-      ctx.fillText(line, PAGE_W - margin, y);
-      y += 26;
-    }
+    const page = await toPage(canvas);
+    pages.push(page);
   }
-  return toPage(canvas);
+  return pages;
 }
 
 function hexToTint(hex: string, alpha: number): string {
