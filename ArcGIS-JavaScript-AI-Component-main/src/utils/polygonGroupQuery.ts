@@ -6,6 +6,8 @@ import MapView from "@arcgis/core/views/MapView";
 import type FeatureLayer from "@arcgis/core/layers/FeatureLayer";
 import type GroupLayer from "@arcgis/core/layers/GroupLayer";
 import type Sublayer from "@arcgis/core/layers/support/Sublayer";
+import ActionButton from "@arcgis/core/support/actions/ActionButton";
+import type { ActionEvent } from "@arcgis/core/widgets/Popup/types";
 import * as geodesicBufferOperator from "@arcgis/core/geometry/operators/geodesicBufferOperator.js";
 import * as unionOperator from "@arcgis/core/geometry/operators/unionOperator.js";
 import * as intersectionOperator from "@arcgis/core/geometry/operators/intersectionOperator.js";
@@ -26,6 +28,7 @@ import { standardScaleAtLeast } from "./mapScale";
 import { cloneGroupForExport } from "./mapSnapshot";
 import { ZONE_NAME_FIELD, ZONE_ROWS, buildZoneColumns, mergeCells, ragCells, type ZoneAttrs } from "./zoneTable";
 import { fetchZoneInfo, type ZonePlanResult } from "./planInfo";
+import { queryRecordPage, RECORD_PAGE_SIZE } from "./recordPaging";
 
 /** Buffer distance (meters) applied around the drawn polygon / plan boundary. */
 export const QUERY_BUFFER_METERS = 100;
@@ -208,7 +211,7 @@ export class PolygonGroupQueryController {
     view: MapView,
     private readonly onResult: (result: PolygonQueryResult) => void,
     private readonly onBusy: (busy: boolean) => void,
-    private readonly onError: (message: string) => void,
+    private readonly onError: (message: string | null) => void,
     private readonly onDrawing: (drawing: boolean) => void,
     private readonly onPolygonChange: (exists: boolean) => void,
   ) {
@@ -261,6 +264,7 @@ export class PolygonGroupQueryController {
     this.onPolygonChange(false);
     this.popupRequest?.abort();
     this.popupRequest = null;
+    this.view.closePopup();
     this.sketchVM.cancel();
     this.sketchLayer.removeAll();
     this.view.graphics.removeMany(this.resultGraphics);
@@ -280,13 +284,14 @@ export class PolygonGroupQueryController {
     }
   }
 
-  /** Open the map's existing popup with all records counted for this layer, including the buffer. */
+  /** Browse the counted records in bounded pages using the map's existing popup. */
   async openLayerPopup(layerId: string): Promise<void> {
     const analysis = this.analysis;
     const layer = this.leafByKey.get(layerId);
     if (!analysis || !layer) throw new Error("לא נמצאה שכבה בתוצאות השרטוט");
 
     this.popupRequest?.abort();
+    this.view.closePopup();
     const request = new AbortController();
     this.popupRequest = request;
     try {
@@ -299,37 +304,85 @@ export class PolygonGroupQueryController {
       query.returnGeometry = true;
       query.outSpatialReference = this.view.spatialReference;
 
-      const fetchBatch = async (ids: typeof objectIds): Promise<Graphic[]> => {
+      const fetchBatch = async (ids: typeof objectIds) => {
         const batch = query.clone();
         batch.objectIds = ids;
-        const result = await layer.queryFeatures(batch, { signal: request.signal });
-        if (!result.exceededTransferLimit) return result.features;
-        if (ids.length === 1) throw new Error("לא ניתן לטעון את כל הרשומות החותכות");
-        const middle = Math.ceil(ids.length / 2);
-        const first = await fetchBatch(ids.slice(0, middle));
-        const second = await fetchBatch(ids.slice(middle));
-        return [...first, ...second];
+        return layer.queryFeatures(batch, { signal: request.signal });
       };
-      const features: Graphic[] = [];
-      for (let i = 0; i < objectIds.length; i += 200) {
-        const batch = await fetchBatch(objectIds.slice(i, i + 200));
-        features.push(...batch);
-      }
-      if (request.signal.aborted) return;
-      const template = layer.popupTemplate ?? layer.createPopupTemplate();
-      for (const feature of features) {
-        feature.layer = layer;
-        feature.popupTemplate = template;
-      }
-      await this.view.openPopup({
-        features,
-        location: analysis.polygon.extent?.center,
+      const savedTemplate = layer.popupTemplate ?? layer.createPopupTemplate();
+      if (!savedTemplate) throw new Error("לא ניתן ליצור חלון רשומות לשכבה");
+      const template = savedTemplate.clone();
+      const previous = new ActionButton({
+        id: "polygon-records-previous-page", title: "לעמוד הקודם", icon: "chevron-right",
       });
-    } catch (error) {
+      const next = new ActionButton({
+        id: "polygon-records-next-page", title: "לעמוד הבא", icon: "chevron-left",
+      });
+      const status = new ActionButton({ id: "polygon-records-page", disabled: true, icon: "list" });
+      const authoredActions = template.actions?.toArray() ?? [];
+      const pageCount = Math.ceil(objectIds.length / RECORD_PAGE_SIZE);
+      if (pageCount > 1) template.actions = [status, previous, next, ...authoredActions];
+      let currentPage = 0;
+      const showPage = async (page: number) => {
+        this.onError(null);
+        previous.disabled = next.disabled = true;
+        status.active = true;
+        try {
+          const features = await queryRecordPage(objectIds, page, fetchBatch, request.signal);
+          for (const feature of features) {
+            feature.layer = layer;
+            feature.popupTemplate = template;
+          }
+          await this.view.openPopup({ features, location: analysis.polygon.extent?.center });
+          if (request.signal.aborted) {
+            if (this.view.popup?.selectedFeature?.popupTemplate === template) this.view.closePopup();
+            return;
+          }
+          currentPage = page;
+          const first = page * RECORD_PAGE_SIZE + 1;
+          const last = Math.min((page + 1) * RECORD_PAGE_SIZE, objectIds.length);
+          status.title = `עמוד ${page + 1} מתוך ${pageCount} · רשומות ${first}–${last} מתוך ${objectIds.length}`;
+        } finally {
+          status.active = false;
+          if (!request.signal.aborted) {
+            previous.disabled = currentPage === 0;
+            next.disabled = currentPage === pageCount - 1;
+          }
+        }
+      };
+      await showPage(0);
       if (request.signal.aborted) return;
-      throw error;
-    } finally {
+      if (pageCount === 1) {
+        if (this.popupRequest === request) this.popupRequest = null;
+        return;
+      }
+      const popup = this.view.popup;
+      if (!popup) throw new Error("לא ניתן לפתוח את חלון הרשומות");
+      const actionHandle = popup.on("trigger-action", ({ action }: ActionEvent) => {
+        if (action.disabled) return;
+        const page = action.id === previous.id ? currentPage - 1 : action.id === next.id ? currentPage + 1 : null;
+        if (page === null) return;
+        void showPage(page).catch((error: unknown) => {
+          if (!request.signal.aborted) this.onError(error instanceof Error ? error.message : String(error));
+        });
+      });
+      const closeHandle = reactiveUtils.watch(
+        () => [popup.visible, popup.selectedFeature] as const,
+        ([visible, feature]) => {
+          if (!visible || (feature && feature.popupTemplate !== template)) request.abort();
+        },
+      );
+      request.signal.addEventListener("abort", () => {
+        actionHandle.remove();
+        closeHandle.remove();
+        previous.disabled = next.disabled = true;
+        if (this.popupRequest === request) this.popupRequest = null;
+      }, { once: true });
+    } catch (error) {
+      const cancelled = request.signal.aborted;
+      request.abort();
       if (this.popupRequest === request) this.popupRequest = null;
+      if (!cancelled) throw error;
     }
   }
 

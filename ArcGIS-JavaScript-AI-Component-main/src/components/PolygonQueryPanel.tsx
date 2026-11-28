@@ -58,7 +58,7 @@ export function PolygonQueryPanel({ mapElementRef, isMapReady, webMapId, childre
       setBusy,
       (message) => {
         setError(message);
-        setMinimized(false);
+        if (message) setMinimized(false);
       },
       setDrawing,
       setPolygonExists,

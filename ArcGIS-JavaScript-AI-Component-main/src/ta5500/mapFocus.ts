@@ -258,10 +258,16 @@ export function captureBaseline(view: MapView): void {
   baselineStore.set({ visibility, viewpointJson: (saved ?? view.viewpoint)?.toJSON() ?? null });
 }
 
+/** Undo assistant focus without navigating or removing the user's drawn polygon. */
+export function clearMapFocus(view: MapView): void {
+  callToken++;
+  view.animation?.stop();
+  restoreMap(view, focusStore.clear());
+}
+
 /** Undo any focus, then return layer visibility and the view to the startup baseline (no baseline: just undo the focus). */
 export async function resetFocus(view: MapView): Promise<void> {
-  callToken++;
-  restoreMap(view, focusStore.clear());
+  clearMapFocus(view);
   const baseline = baselineStore.get();
   if (!baseline) return;
   const layers = view.map?.allLayers.toArray() ?? [];

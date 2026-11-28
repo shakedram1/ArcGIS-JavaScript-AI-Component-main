@@ -3,6 +3,7 @@ import WebMap from "@arcgis/core/WebMap";
 import { fetchPortalItemTitle, getCredential } from "../utils/arcgisOnline";
 import { DEFAULT_LIVE_MAP_SCALE } from "../utils/mapScale";
 import { captureLayerVisibility, restoreLayerVisibility } from "../utils/layerVisibility";
+import { clearMapFocus, getView } from "../ta5500/mapFocus";
 
 const LAST_WEBMAP_STORAGE_KEY = "arcgis-assistant:last-webmap";
 
@@ -84,7 +85,14 @@ export function useWebMap(
   }, []);
 
   const resetLayerVisibility = useCallback(() => {
-    if (initialLayerVisibility) restoreLayerVisibility(initialLayerVisibility);
+    if (!initialLayerVisibility) return;
+    const view = getView();
+    if (!view) {
+      console.error("Cannot reset layer visibility before the map view is ready.");
+      return;
+    }
+    clearMapFocus(view);
+    restoreLayerVisibility(initialLayerVisibility);
   }, [initialLayerVisibility]);
 
   // Restore last map from localStorage on sign-in, falling back to the configured default
