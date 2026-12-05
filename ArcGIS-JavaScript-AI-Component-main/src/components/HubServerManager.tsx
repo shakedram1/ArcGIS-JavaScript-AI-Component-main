@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { resolveArcgisMcpBaseUrl } from "../utils/arcgisMcp";
 
 // ── Types (matches hub REST API responses) ────────────────────────────────────
 
@@ -44,7 +45,7 @@ interface DesktopServerSnippet {
 
 // ── Hub API helpers ───────────────────────────────────────────────────────────
 
-const HUB_API = "/api/mcp";
+const HUB_API = resolveArcgisMcpBaseUrl().replace(/\/+$/, "");
 
 async function hubApi(method: string, path: string, body?: Record<string, unknown>): Promise<any> {
   const init: RequestInit = { method };
