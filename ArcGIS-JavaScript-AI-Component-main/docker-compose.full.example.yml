@@ -5,22 +5,29 @@
 #
 # Only `web` is published. The other services talk on the compose network.
 #
-# Usage, from this folder, with the ta5500-rag repository checked out next to this repository
-# (or set TA5500_RAG_DIR to its path):
+# Everything is packaged in the images (the app build, the hub, the RAG index, the embedding model),
+# so a server needs only this file and a .env; nothing is downloaded or built when containers start.
+#
+# Run the prebuilt images (default: ronenii/* on Docker Hub, see the *_IMAGE variables):
 #   cp .env.example .env            # set VITE_ARCGIS_OAUTH_APP_ID and RAG_API_KEY at least
+#   docker compose -f docker-compose.full.example.yml pull
+#   docker compose -f docker-compose.full.example.yml up -d --no-build
+#   open http://localhost:8080
+#
+# Or build them from source, with the ta5500-rag repository checked out next to this repository
+# (or TA5500_RAG_DIR set to its path):
 #   docker compose -f docker-compose.full.example.yml up -d --build
-#   open http://localhost:8080      (first start downloads the ~1 GB embedding model)
 #
 # Production notes:
 #   - Put TLS in front of `web` (a load balancer or reverse proxy); ArcGIS OAuth needs https in production.
 #   - Add the public URL of `web` to the redirect URIs of the ArcGIS OAuth app (VITE_ARCGIS_OAUTH_APP_ID).
-#   - To deploy prebuilt images, set the *_IMAGE variables and run `docker compose ... pull` instead of --build.
+#   - Pin the *_IMAGE variables to commit tags (e.g. ronenii/arcgis-assistant-web:7997039) rather than latest.
 
 name: arcgis-assistant
 
 services:
   web:
-    image: ${WEB_IMAGE:-arcgis-assistant-web}
+    image: ${WEB_IMAGE:-ronenii/arcgis-assistant-web:latest}
     build:
       context: .
       dockerfile: docker/web/Dockerfile
@@ -40,7 +47,7 @@ services:
         condition: service_healthy
 
   hub:
-    image: ${HUB_IMAGE:-arcgis-assistant-hub}
+    image: ${HUB_IMAGE:-ronenii/arcgis-assistant-hub:latest}
     build:
       context: .
       dockerfile: docker/hub/Dockerfile
@@ -56,7 +63,7 @@ services:
         condition: service_healthy
 
   mcp:
-    image: ${RAG_MCP_IMAGE:-ta5500-rag-mcp}
+    image: ${RAG_MCP_IMAGE:-ronenii/ta5500-rag-mcp:latest}
     build:
       context: ${TA5500_RAG_DIR:-../../ta5500-rag}/mcp
     environment:
@@ -69,7 +76,7 @@ services:
         condition: service_started
 
   service:
-    image: ${RAG_SERVICE_IMAGE:-ta5500-rag-service}
+    image: ${RAG_SERVICE_IMAGE:-ronenii/ta5500-rag-service:latest}
     build:
       context: ${TA5500_RAG_DIR:-../../ta5500-rag}
       dockerfile: service/Dockerfile
@@ -77,27 +84,23 @@ services:
       RAG_EMBED_BASE_URL: http://embedder:8080/v1
       RAG_API_KEY: ${RAG_API_KEY:-}
       WEB_CONCURRENCY: ${RAG_WORKERS:-1}
-    volumes:
-      - ${RAG_BUNDLE_DIR:-../../ta5500-rag/bundle}:/data:ro
+    # the index is in the image; to serve another bundle without rebuilding:
+    # volumes:
+    #   - ./other-bundle:/data:ro
     restart: unless-stopped
     depends_on:
       embedder:
         condition: service_healthy
 
   embedder:
-    # pinned to the build the index parity was checked with (see ta5500-rag/docker-compose.yml)
-    image: ghcr.io/ggml-org/llama.cpp:server@sha256:8ee4ec7ce58a921313d07390c6699af13aa5ec083f3cdf67e5f4155767047373
-    command: ["-hf", "CompendiumLabs/bge-m3-gguf:F16", "--embeddings", "-b", "2048", "-ub", "2048",
-              "--host", "0.0.0.0", "--port", "8080"]
-    volumes:
-      - model-cache:/root/.cache
+    # the pinned llama.cpp server with the bge-m3 model baked in (ta5500-rag/embedder/Dockerfile)
+    image: ${RAG_EMBEDDER_IMAGE:-ronenii/ta5500-rag-embedder:latest}
+    build:
+      context: ${TA5500_RAG_DIR:-../../ta5500-rag}/embedder
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
       interval: 10s
       timeout: 5s
-      retries: 60
+      retries: 30
       start_period: 30s
-
-volumes:
-  model-cache:
