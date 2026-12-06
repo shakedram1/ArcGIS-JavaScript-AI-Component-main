@@ -4,6 +4,7 @@ import { fetchPortalItemTitle, getCredential } from "../utils/arcgisOnline";
 import { DEFAULT_LIVE_MAP_SCALE } from "../utils/mapScale";
 import { captureLayerVisibility, restoreLayerVisibility } from "../utils/layerVisibility";
 import { clearMapFocus, getView } from "../ta5500/mapFocus";
+import { getConfig } from "../config/runtimeConfig";
 
 const LAST_WEBMAP_STORAGE_KEY = "arcgis-assistant:last-webmap";
 
@@ -99,7 +100,7 @@ export function useWebMap(
   useEffect(() => {
     if (!isSignedIn || webMapId) return;
     const stored = window.localStorage.getItem(LAST_WEBMAP_STORAGE_KEY)?.trim();
-    const initial = stored || import.meta.env.VITE_DEFAULT_WEBMAP_ID?.trim();
+    const initial = stored || getConfig("VITE_DEFAULT_WEBMAP_ID");
     if (initial) loadMap(initial);
   }, [isSignedIn, webMapId, loadMap]);
 

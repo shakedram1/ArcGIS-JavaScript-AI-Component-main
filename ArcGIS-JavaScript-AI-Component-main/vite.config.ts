@@ -2,14 +2,15 @@ import { readFileSync } from "node:fs";
 import { defineConfig, loadEnv } from "vite";
 import react from "@vitejs/plugin-react";
 
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ command, mode }) => {
   const env = loadEnv(mode, ".", "");
   const proxyTarget =
     (env.VITE_MCP_PROXY_TARGET || env.VITE_ARCGIS_MCP_PROXY_TARGET || "http://127.0.0.1:8808").replace(/\/+$/, "");
 
+  // Dev server only: `vite build` (the Docker image) must not need the local cert files.
   const certPath = env.VITE_DEV_HTTPS_CERT || "C:/dev/arcgis-experience-builder-1.18/server/cert/server.cert";
   const keyPath = env.VITE_DEV_HTTPS_KEY || "C:/dev/arcgis-experience-builder-1.18/server/cert/server.key";
-  const https = env.VITE_DEV_HTTPS === "false"
+  const https = command !== "serve" || env.VITE_DEV_HTTPS === "false"
     ? undefined
     : { cert: readFileSync(certPath), key: readFileSync(keyPath) };
 

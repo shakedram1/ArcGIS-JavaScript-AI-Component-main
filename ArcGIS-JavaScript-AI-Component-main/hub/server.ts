@@ -15,6 +15,18 @@
  *   npx tsx hub/server.ts                        (uses mcp-hub.config.json)
  *   npx tsx hub/server.ts --config my.json       (custom config path)
  *   MCP_HUB_PORT=9000 npx tsx hub/server.ts      (override port)
+ *
+ * Environment (all optional):
+ *   MCP_HUB_PORT          listen port (default: config "port", else 8808)
+ *   MCP_HUB_HOST          bind address (default 127.0.0.1; 0.0.0.0 in a container)
+ *   MCP_HUB_CONFIG        config file path (same as --config)
+ *   MCP_HUB_CORS_ORIGINS  comma-separated allowed browser origins (default: any)
+ *   MCP_HUB_READ_ONLY     "true": refuse adding, editing and deleting servers through the
+ *                         REST API (start/stop still work) — use it wherever the hub is
+ *                         reachable by others, since a stdio server runs any command.
+ *   ${VAR} / ${VAR:-default} in a server's url, command, args, env and cwd are filled in
+ *   from the hub's environment when the server starts; the config file keeps the
+ *   placeholder, so secrets such as RAG_API_KEY stay out of it.
  */
 
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
@@ -84,6 +96,7 @@ function resolveConfigPath(): string {
   if (flagIdx !== -1 && process.argv[flagIdx + 1]) {
     return resolve(process.argv[flagIdx + 1]);
   }
+  if (process.env.MCP_HUB_CONFIG?.trim()) return resolve(process.env.MCP_HUB_CONFIG.trim());
   const localPath = resolve("mcp-hub.config.local.json");
   if (existsSync(localPath)) return localPath;
   return resolve("mcp-hub.config.json");
@@ -94,7 +107,11 @@ const CONFIG_PATH = resolveConfigPath();
 function loadConfig(): HubConfig {
   if (!existsSync(CONFIG_PATH)) {
     const empty: HubConfig = { port: 8808, servers: [] };
-    writeFileSync(CONFIG_PATH, JSON.stringify(empty, null, 2));
+    try {
+      writeFileSync(CONFIG_PATH, JSON.stringify(empty, null, 2));
+    } catch (err: any) {
+      console.warn(`  ! no config at ${CONFIG_PATH} and could not create it: ${err?.message ?? err}`);
+    }
     return empty;
   }
 
@@ -138,9 +155,35 @@ function loadConfig(): HubConfig {
 
 let hubConfig: HubConfig;
 
+const READ_ONLY = /^(1|true|yes)$/i.test(process.env.MCP_HUB_READ_ONLY?.trim() ?? "");
+
 function saveConfig(): void {
   hubConfig.servers = Array.from(serverStates.values()).map((s) => s.config);
-  writeFileSync(CONFIG_PATH, JSON.stringify(hubConfig, null, 2));
+  try {
+    writeFileSync(CONFIG_PATH, JSON.stringify(hubConfig, null, 2));
+  } catch (err: any) {
+    // e.g. a config mounted read-only into a container: keep running with the in-memory state
+    console.warn(`  ! could not save ${CONFIG_PATH}: ${err?.message ?? err}`);
+  }
+}
+
+/** Fill ${VAR} and ${VAR:-default} from the hub's environment. */
+function expandEnv(value: string): string {
+  return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g, (_m, name: string, fallback?: string) => {
+    const v = process.env[name];
+    return v !== undefined && v !== "" ? v : (fallback ?? "");
+  });
+}
+
+function expandServerConfig(c: ServerConfig): ServerConfig {
+  return {
+    ...c,
+    url: c.url !== undefined ? expandEnv(c.url) : undefined,
+    command: c.command !== undefined ? expandEnv(c.command) : undefined,
+    args: (c.args ?? []).map(expandEnv),
+    env: Object.fromEntries(Object.entries(c.env ?? {}).map(([k, v]) => [k, expandEnv(v)])),
+    cwd: c.cwd !== undefined ? expandEnv(c.cwd) : undefined,
+  };
 }
 
 function generateId(): string {
@@ -237,18 +280,19 @@ async function startServer(state: ServerState): Promise<void> {
 
   try {
     let transport: Transport;
+    const cfg = expandServerConfig(state.config);
 
-    if (state.config.transport === "stdio") {
+    if (cfg.transport === "stdio") {
       // ── Stdio: spawn a local process ────────────────────────────────────
-      if (!state.config.command) throw new Error("command is required for stdio transport");
+      if (!cfg.command) throw new Error("command is required for stdio transport");
       const stdio = new StdioClientTransport({
-        command: state.config.command,
-        args: state.config.args ?? [],
+        command: cfg.command,
+        args: cfg.args ?? [],
         env:
-          state.config.env && Object.keys(state.config.env).length > 0
-            ? { ...(process.env as Record<string, string>), ...state.config.env }
+          cfg.env && Object.keys(cfg.env).length > 0
+            ? { ...(process.env as Record<string, string>), ...cfg.env }
             : undefined,
-        cwd: state.config.cwd,
+        cwd: cfg.cwd,
         stderr: "pipe",
       });
 
@@ -262,8 +306,8 @@ async function startServer(state: ServerState): Promise<void> {
       transport = stdio;
     } else {
       // ── URL: bridge to a running remote server ──────────────────────────
-      if (!state.config.url) throw new Error("url is required for url transport");
-      const endpoint = new URL(state.config.url);
+      if (!cfg.url) throw new Error("url is required for url transport");
+      const endpoint = new URL(cfg.url);
 
       // Try streamable HTTP first (MCP 2025-03-26); fall back to SSE only when
       // the error is NOT a 404, which would mean SSE will also fail.
@@ -276,7 +320,7 @@ async function startServer(state: ServerState): Promise<void> {
       } catch (probeErr: any) {
         const msg: string = probeErr?.message ?? "";
         if (/\b404\b|not found/i.test(msg)) {
-          throw new Error(`Cannot connect to MCP server at ${state.config.url} (${msg}). Check the URL.`);
+          throw new Error(`Cannot connect to MCP server at ${cfg.url} (${msg}). Check the URL.`);
         }
         transport = new SSEClientTransport(endpoint);
       }
@@ -310,7 +354,7 @@ async function startServer(state: ServerState): Promise<void> {
       inputSchema: t.inputSchema as Record<string, unknown> | undefined,
     }));
 
-    const mode = state.config.transport === "stdio" ? `pid ${(transport as any).pid}` : state.config.url;
+    const mode = cfg.transport === "stdio" ? `pid ${(transport as any).pid}` : cfg.url;
     console.log(
       `  ✓ ${state.config.label} — ${state.tools.length} tools (${mode})`,
     );
@@ -394,8 +438,21 @@ function serializeState(state: ServerState) {
 
 function buildApp() {
   const app = express();
-  app.use(cors());
-  app.use(express.json());
+  const corsOrigins = (process.env.MCP_HUB_CORS_ORIGINS ?? "")
+    .split(",")
+    .map((o) => o.trim())
+    .filter(Boolean);
+  app.use(cors(corsOrigins.length ? { origin: corsOrigins } : undefined));
+  app.use(express.json({ limit: "4mb" }));
+
+  // Management writes can register a stdio server, i.e. run a command on this host.
+  const refuseWhenReadOnly = (_req: Request, res: Response, next: () => void) => {
+    if (READ_ONLY) {
+      res.status(403).json({ error: "The hub is read-only (MCP_HUB_READ_ONLY); edit its config file instead." });
+      return;
+    }
+    next();
+  };
 
   // Health
   app.get("/health", (_req: Request, res: Response) => {
@@ -418,7 +475,7 @@ function buildApp() {
   });
 
   // Add a server
-  app.post("/servers", async (req: Request, res: Response) => {
+  app.post("/servers", refuseWhenReadOnly, async (req: Request, res: Response) => {
     const incoming = req.body as Record<string, unknown>;
     const config = normalizeIncomingServer(incoming, true);
 
@@ -451,7 +508,7 @@ function buildApp() {
   });
 
   // Update a server
-  app.put("/servers/:id", async (req: Request, res: Response) => {
+  app.put("/servers/:id", refuseWhenReadOnly, async (req: Request, res: Response) => {
     const id = String(req.params.id);
     const state = serverStates.get(id);
     if (!state) {
@@ -506,7 +563,7 @@ function buildApp() {
   });
 
   // Delete a server
-  app.delete("/servers/:id", async (req: Request, res: Response) => {
+  app.delete("/servers/:id", refuseWhenReadOnly, async (req: Request, res: Response) => {
     const id = String(req.params.id);
     const state = serverStates.get(id);
     if (!state) {
@@ -643,9 +700,11 @@ async function main() {
     }
   }
 
+  const host = process.env.MCP_HUB_HOST?.trim() || "127.0.0.1";
   const app = buildApp();
-  app.listen(port, () => {
-    console.log(`\nMCP Hub listening on http://127.0.0.1:${port}`);
+  app.listen(port, host, () => {
+    console.log(`\nMCP Hub listening on http://${host}:${port}${READ_ONLY ? " (read-only)" : ""}`);
+    console.log(`  Config:    ${CONFIG_PATH}`);
     console.log(`  JSON-RPC:  POST /  or  POST /mcp`);
     console.log(`  Manage:    GET|POST /servers   PUT|DELETE /servers/:id`);
     console.log(`  Toggle:    POST /servers/:id/start   POST /servers/:id/stop`);

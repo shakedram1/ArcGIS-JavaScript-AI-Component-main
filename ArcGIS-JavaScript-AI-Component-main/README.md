@@ -171,6 +171,32 @@ cd ArcGIS-JavaScript-AI-Component
 npm run hub:dev
 ```
 
+## Production: Docker Images and Compose
+
+Each part of the system has its own image, and `docker-compose.full.example.yml` runs them all together:
+
+| Service | Image (Dockerfile) | What it does |
+|---|---|---|
+| `web` | `docker/web/Dockerfile` | nginx serving the Vite build. It proxies `/api/mcp` to the hub, as the Vite dev proxy does in development. The only published port (`WEB_HOST_PORT`, default `8080`). |
+| `hub` | `docker/hub/Dockerfile` | The MCP hub, bundled into one file. Its default config (`docker/hub/hub.config.json`) registers the TA5500 MCP server as a `url` server. |
+| `mcp` | `ta5500-rag/mcp/Dockerfile` | The TA5500 MCP server over Streamable HTTP (`MCP_TRANSPORT=http`). |
+| `service` | `ta5500-rag/service/Dockerfile` | The RAG API, with the index (`bundle/`) inside the image. |
+| `embedder` | `ta5500-rag/embedder/Dockerfile` | The pinned llama.cpp server with the bge-m3 model inside the image. |
+
+Everything is packaged in the images, so a server needs only the compose file and a `.env`, and nothing is downloaded or built when the containers start. The prebuilt images are on Docker Hub under `ronenii/` (tags: the repository's commit and `latest`), and the compose file uses them by default:
+
+```bash
+cp .env.example .env    # set VITE_ARCGIS_OAUTH_APP_ID and RAG_API_KEY at least
+docker compose -f docker-compose.full.example.yml pull
+docker compose -f docker-compose.full.example.yml up -d --no-build
+```
+
+To build from source instead, run `up -d --build`, with the `ta5500-rag` checkout as a sibling of this repository (or `TA5500_RAG_DIR` set to its path).
+
+- **Runtime config.** The `VITE_*` app settings are read when the container starts, not at build time. The entrypoint (`docker/web/entrypoint.sh`) writes them to `/config.js`, and the app reads them through `src/config/runtimeConfig.ts`, falling back to `import.meta.env` (`.env.local`) in dev. One image therefore serves every environment.
+- **Hub settings.** These are `MCP_HUB_HOST`, `MCP_HUB_PORT`, `MCP_HUB_CONFIG`, `MCP_HUB_CORS_ORIGINS` and `MCP_HUB_READ_ONLY`. The image defaults to read-only, because the hub's REST API could otherwise register a stdio server, which means running a command on the host. In read-only mode, change servers by mounting your own config over `/config/mcp-hub.config.json`. Config values may contain `${VAR}` or `${VAR:-default}`, which the hub fills in from its environment when a server starts. Secrets such as API keys can therefore stay out of the file.
+- **Before going live:** put TLS in front of `web`, and add its public URL to the redirect URIs of the ArcGIS OAuth app.
+
 ## Full Dev Stack: App + MCP Hub + TA5500 RAG (Linux / WSL)
 
 This is the setup used for day-to-day development on the Tel Aviv master plan (תא/5500): the RAG service in Docker, the MCP hub, and the Vite dev server, all on one machine. It was written on WSL 2 (Ubuntu) but works the same on Linux and macOS.

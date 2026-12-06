@@ -21,6 +21,7 @@ import HubServerManager from "./components/HubServerManager";
 import { resolveArcgisMcpBaseUrl } from "./utils/arcgisMcp";
 import { getLastTa5500Hits } from "./utils/assistantState";
 import { PdfViewerWindow } from "./components/PdfViewerWindow"; // nb_changed 2026-11-16: TA5500 PDF viewer window
+import { getConfig } from "./config/runtimeConfig";
 
 // ---------------------------------------------------------------------------
 // App-level helpers
@@ -44,14 +45,12 @@ export default function App() {
   const appMode = resolveAppMode(clientParams);
 
   const appName =
-    (import.meta.env.VITE_APP_NAME as string | undefined)?.trim() ||
+    getConfig("VITE_APP_NAME") ||
     "עוזר AI מבוסס מפות של ArcGIS";
   const portalUrl =
-    (import.meta.env.VITE_ARCGIS_PORTAL_URL as string | undefined)?.trim() ||
+    getConfig("VITE_ARCGIS_PORTAL_URL") ||
     "https://www.arcgis.com";
-  const oauthClientId = (
-    import.meta.env.VITE_ARCGIS_OAUTH_APP_ID as string | undefined
-  )?.trim();
+  const oauthClientId = getConfig("VITE_ARCGIS_OAUTH_APP_ID");
   const mcpBaseUrl = resolveArcgisMcpBaseUrl();
 
   // Hooks

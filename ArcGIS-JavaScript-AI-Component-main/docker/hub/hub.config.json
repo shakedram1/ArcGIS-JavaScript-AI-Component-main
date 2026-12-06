@@ -1,0 +1,12 @@
+{
+  "port": 8808,
+  "servers": [
+    {
+      "id": "ta5500",
+      "label": "TA5500 RAG (תוכנית המתאר)",
+      "transport": "url",
+      "url": "${TA5500_MCP_URL:-http://mcp:3000/mcp}",
+      "enabled": true
+    }
+  ]
+}

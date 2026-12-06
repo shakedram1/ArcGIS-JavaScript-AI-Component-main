@@ -1,0 +1,19 @@
+node_modules
+dist
+.git
+.claude
+.vscode
+docs
+tests
+*.log
+*.har
+# local secrets and machine config
+.env
+.env.*
+/mcp-hub.config.json
+/mcp-hub.config.local.json
+mcp-knowledge-base.json
+*.pem
+*.key
+*.crt
+/masterplan5500.pdf

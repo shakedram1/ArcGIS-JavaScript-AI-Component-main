@@ -1,0 +1,106 @@
+# The whole system in one compose project:
+#
+#   browser ──► web (nginx: the app + /api/mcp proxy) ──► hub (MCP hub) ──► mcp (ta5500-rag MCP, HTTP)
+#                                                                               └──► service (ta5500-rag API) ──► embedder (llama.cpp, bge-m3)
+#
+# Only `web` is published. The other services talk on the compose network.
+#
+# Everything is packaged in the images (the app build, the hub, the RAG index, the embedding model),
+# so a server needs only this file and a .env; nothing is downloaded or built when containers start.
+#
+# Run the prebuilt images (default: ronenii/* on Docker Hub, see the *_IMAGE variables):
+#   cp .env.example .env            # set VITE_ARCGIS_OAUTH_APP_ID and RAG_API_KEY at least
+#   docker compose -f docker-compose.full.example.yml pull
+#   docker compose -f docker-compose.full.example.yml up -d --no-build
+#   open http://localhost:8080
+#
+# Or build them from source, with the ta5500-rag repository checked out next to this repository
+# (or TA5500_RAG_DIR set to its path):
+#   docker compose -f docker-compose.full.example.yml up -d --build
+#
+# Production notes:
+#   - Put TLS in front of `web` (a load balancer or reverse proxy); ArcGIS OAuth needs https in production.
+#   - Add the public URL of `web` to the redirect URIs of the ArcGIS OAuth app (VITE_ARCGIS_OAUTH_APP_ID).
+#   - Pin the *_IMAGE variables to commit tags (e.g. ronenii/arcgis-assistant-web:7997039) rather than latest.
+
+name: arcgis-assistant
+
+services:
+  web:
+    image: ${WEB_IMAGE:-ronenii/arcgis-assistant-web:latest}
+    build:
+      context: .
+      dockerfile: docker/web/Dockerfile
+    environment:
+      VITE_ARCGIS_OAUTH_APP_ID: ${VITE_ARCGIS_OAUTH_APP_ID:?set VITE_ARCGIS_OAUTH_APP_ID in .env}
+      VITE_ARCGIS_PORTAL_URL: ${VITE_ARCGIS_PORTAL_URL:-https://www.arcgis.com}
+      VITE_APP_NAME: ${VITE_APP_NAME:-}
+      VITE_DEFAULT_WEBMAP_ID: ${VITE_DEFAULT_WEBMAP_ID:-}
+      VITE_MCP_BASE_URL: /api/mcp
+      MCP_HUB_URL: http://hub:8808
+      MCP_PROXY_TIMEOUT: ${MCP_PROXY_TIMEOUT:-300s}
+    ports:
+      - "${WEB_HOST_BIND:-0.0.0.0}:${WEB_HOST_PORT:-8080}:8080"
+    restart: unless-stopped
+    depends_on:
+      hub:
+        condition: service_healthy
+
+  hub:
+    image: ${HUB_IMAGE:-ronenii/arcgis-assistant-hub:latest}
+    build:
+      context: .
+      dockerfile: docker/hub/Dockerfile
+    environment:
+      MCP_HUB_READ_ONLY: ${MCP_HUB_READ_ONLY:-true}
+      TA5500_MCP_URL: http://mcp:3000/mcp
+    # To use your own server list, mount it over the default:
+    # volumes:
+    #   - ./my-hub.config.json:/config/mcp-hub.config.json:ro
+    restart: unless-stopped
+    depends_on:
+      mcp:
+        condition: service_healthy
+
+  mcp:
+    image: ${RAG_MCP_IMAGE:-ronenii/ta5500-rag-mcp:latest}
+    build:
+      context: ${TA5500_RAG_DIR:-../../ta5500-rag}/mcp
+    environment:
+      RAG_BASE_URL: http://service:8000
+      RAG_API_KEY: ${RAG_API_KEY:-}
+      RAG_TIMEOUT_MS: ${RAG_TIMEOUT_MS:-15000}
+    restart: unless-stopped
+    depends_on:
+      service:
+        condition: service_started
+
+  service:
+    image: ${RAG_SERVICE_IMAGE:-ronenii/ta5500-rag-service:latest}
+    build:
+      context: ${TA5500_RAG_DIR:-../../ta5500-rag}
+      dockerfile: service/Dockerfile
+    environment:
+      RAG_EMBED_BASE_URL: http://embedder:8080/v1
+      RAG_API_KEY: ${RAG_API_KEY:-}
+      WEB_CONCURRENCY: ${RAG_WORKERS:-1}
+    # the index is in the image; to serve another bundle without rebuilding:
+    # volumes:
+    #   - ./other-bundle:/data:ro
+    restart: unless-stopped
+    depends_on:
+      embedder:
+        condition: service_healthy
+
+  embedder:
+    # the pinned llama.cpp server with the bge-m3 model baked in (ta5500-rag/embedder/Dockerfile)
+    image: ${RAG_EMBEDDER_IMAGE:-ronenii/ta5500-rag-embedder:latest}
+    build:
+      context: ${TA5500_RAG_DIR:-../../ta5500-rag}/embedder
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s

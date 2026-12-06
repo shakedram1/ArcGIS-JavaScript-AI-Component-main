@@ -1,3 +1,5 @@
+import { getConfig } from "../config/runtimeConfig";
+
 type ArcgisMcpBaseUrl = string;
 
 export interface ArcgisMcpLayerMatch {
@@ -94,9 +96,7 @@ function normalizeArrayResponse<T>(payload: unknown, key: string): T[] {
 
 export function resolveArcgisMcpBaseUrl(): string {
   // VITE_MCP_BASE_URL takes precedence; fall back to old name for backward compat.
-  const configured =
-    (import.meta.env.VITE_MCP_BASE_URL as string | undefined)?.trim() ||
-    (import.meta.env.VITE_ARCGIS_MCP_BASE_URL as string | undefined)?.trim();
+  const configured = getConfig("VITE_MCP_BASE_URL") || getConfig("VITE_ARCGIS_MCP_BASE_URL");
   return configured || "/api/mcp";
 }
 

@@ -1,0 +1,60 @@
+# Rendered by the nginx image at start: ${VAR} placeholders come from the container environment.
+server {
+    listen 8080;
+    server_name _;
+    root /usr/share/nginx/html;
+
+    client_max_body_size 10m;
+    gzip on;
+    gzip_types text/plain text/css application/javascript application/json image/svg+xml;
+    gzip_min_length 1024;
+
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy strict-origin-when-cross-origin always;
+
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
+    # Runtime settings, rewritten on every container start
+    location = /config.js {
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options nosniff always;
+    }
+
+    # Hashed build output
+    location /assets/ {
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options nosniff always;
+        try_files $uri =404;
+    }
+
+    # MCP hub (what the Vite dev proxy does in development): /api/mcp/x -> hub /x
+    location = /api/mcp {
+        proxy_pass ${MCP_HUB_URL}/;
+        proxy_http_version 1.1;
+        proxy_set_header Host $proxy_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout ${MCP_PROXY_TIMEOUT};
+        proxy_send_timeout ${MCP_PROXY_TIMEOUT};
+    }
+    location /api/mcp/ {
+        proxy_pass ${MCP_HUB_URL}/;
+        proxy_http_version 1.1;
+        proxy_set_header Host $proxy_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout ${MCP_PROXY_TIMEOUT};
+        proxy_send_timeout ${MCP_PROXY_TIMEOUT};
+    }
+
+    # Single-page app
+    location / {
+        add_header Cache-Control "no-cache" always;
+        add_header X-Content-Type-Options nosniff always;
+        try_files $uri $uri/ /index.html;
+    }
+}
