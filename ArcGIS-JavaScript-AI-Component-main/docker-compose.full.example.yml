@@ -73,7 +73,7 @@ services:
     restart: unless-stopped
     depends_on:
       service:
-        condition: service_started
+        condition: service_healthy  # the service is up only after the index is loaded and the embedder answers
 
   service:
     image: ${RAG_SERVICE_IMAGE:-ronenii/ta5500-rag-service:latest}
